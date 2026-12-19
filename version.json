@@ -1,6 +1,6 @@
 {
-  "versionCode": 2,
-  "versionName": "2.0",
+  "versionCode": 35,
+  "versionName": "3.0",
   "url": "https://github.com/YYGYLTY/PixelColorPicker/releases/latest",
-  "notes": "🎉 Compose 重制版 v2.0 已发布：全新界面与开场动效、自定义算法（带实时预览）、检查更新、本地统计，以及大量性能优化与问题修复。"
+  "notes": "🎉 PixelColorPicker 3.0 已发布：独立取色器、颜色数量上限、全屏画布编辑（三组色板 / 噪点 / 调色）、编码模式扩展、历史多选，以及拖拽生成最高提速 56× 与大量修复。"
 }

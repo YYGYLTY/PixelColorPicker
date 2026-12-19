@@ -126,6 +126,16 @@ fun SettingsScreen(
                 checked = viewModel.autoGenerate,
                 onCheckedChange = { viewModel.updateAutoGenerate(it) },
             )
+
+            Spacer(Modifier.height(16.dp))
+
+            // 自动保存历史（默认关闭）
+            SettingsSwitchRow(
+                title = stringResource(R.string.settings_auto_save_history),
+                subtitle = stringResource(R.string.settings_auto_save_history_desc),
+                checked = viewModel.autoSaveHistory,
+                onCheckedChange = { viewModel.updateAutoSaveHistory(it) },
+            )
         }
     }
 

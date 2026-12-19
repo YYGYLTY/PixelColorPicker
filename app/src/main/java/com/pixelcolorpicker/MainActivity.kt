@@ -14,7 +14,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -47,6 +50,7 @@ import com.pixelcolorpicker.ui.CropScreen
 import com.pixelcolorpicker.ui.EditorScreen
 import com.pixelcolorpicker.ui.HomeScreen
 import com.pixelcolorpicker.ui.HistoryScreen
+import com.pixelcolorpicker.ui.PickerScreen
 import com.pixelcolorpicker.ui.MainViewModel
 import com.pixelcolorpicker.ui.PaletteScreen
 import com.pixelcolorpicker.ui.SettingsScreen
@@ -252,16 +256,39 @@ private fun AppContent(viewModel: MainViewModel, context: android.content.Contex
     AnimatedContent(
         targetState = viewModel.subScreen,
         transitionSpec = {
-            if (targetState != SubScreen.None) {
-                // 进入子页面：从右侧轻滑入 + 淡入
-                (slideInHorizontally(tween(260, easing = PcpDecelerate), initialOffsetX = { it / 5 }) +
-                    fadeIn(tween(260, easing = PcpDecelerate)))
-                    .togetherWith(fadeOut(tween(160)))
-            } else {
-                // 返回：淡入 + 向右轻滑出
-                fadeIn(tween(240, easing = PcpDecelerate))
-                    .togetherWith(slideOutHorizontally(tween(260, easing = PcpDecelerate), targetOffsetX = { it / 5 }) +
-                        fadeOut(tween(200)))
+            // 全屏编辑（横屏）↔ 取色器（竖屏）：方向切换本身是系统行为，
+            // 用淡入 + 缩放 + 上升把硬切感盖住，来回都一样顺。
+            val pickerSwitch =
+                (initialState == SubScreen.Editor && targetState == SubScreen.Picker) ||
+                    (initialState == SubScreen.Picker && targetState == SubScreen.Editor)
+            when {
+                pickerSwitch -> {
+                    (fadeIn(tween(300, easing = PcpDecelerate)) +
+                        scaleIn(tween(300, easing = PcpDecelerate), initialScale = 0.94f) +
+                        slideInVertically(tween(300, easing = PcpDecelerate)) { it / 12 })
+                        .togetherWith(
+                            fadeOut(tween(180)) +
+                                scaleOut(tween(220, easing = PcpDecelerate), targetScale = 0.97f) +
+                                slideOutVertically(tween(220, easing = PcpDecelerate)) { -it / 16 },
+                        )
+                }
+                targetState != SubScreen.None -> {
+                    // 进入子页面（编辑/裁剪/历史/设置/取色）：右滑 + 淡入 + 轻缩放
+                    (slideInHorizontally(tween(260, easing = PcpDecelerate), initialOffsetX = { it / 5 }) +
+                        fadeIn(tween(260, easing = PcpDecelerate)) +
+                        scaleIn(tween(260, easing = PcpDecelerate), initialScale = 0.985f))
+                        .togetherWith(fadeOut(tween(160)) + scaleOut(tween(200), targetScale = 0.99f))
+                }
+                else -> {
+                    // 返回：淡入 + 向右轻滑出 + 轻缩放
+                    (fadeIn(tween(240, easing = PcpDecelerate)) +
+                        scaleIn(tween(240, easing = PcpDecelerate), initialScale = 0.99f))
+                        .togetherWith(
+                            slideOutHorizontally(tween(260, easing = PcpDecelerate), targetOffsetX = { it / 5 }) +
+                                fadeOut(tween(200)) +
+                                scaleOut(tween(220, easing = PcpDecelerate), targetScale = 0.985f),
+                        )
+                }
             }
         },
         label = "subScreen",
@@ -289,6 +316,12 @@ private fun AppContent(viewModel: MainViewModel, context: android.content.Contex
         }
         SubScreen.History -> {
             HistoryScreen(
+                viewModel = viewModel,
+                onBack = { viewModel.navigateBack() },
+            )
+        }
+        SubScreen.Picker -> {
+            PickerScreen(
                 viewModel = viewModel,
                 onBack = { viewModel.navigateBack() },
             )

@@ -26,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -36,12 +37,18 @@ import com.pixelcolorpicker.ui.theme.PcpColors
 import com.pixelcolorpicker.ui.theme.PcpDecelerate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.foundation.layout.offset
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.runtime.mutableIntStateOf
 
 /**
  * 欢迎动画（重新设计版）。
  *
  * 「欢迎使用」逐字从左滑入，随后「PixelColorPicker」逐字弹性弹出，
- * 最后淡入「点击选择图片」提示并持续轻微呼吸。
+ * 最后淡入「点击选择图片」提示，持续柔和的逐字波浪 + 呼吸渐染。
  *
  * @param played 是否已播放过（复刻旧版 Fragment 行为：切 tab 回来不重播）
  * @param startDelayMs 开场延迟（与展示框展开动效错开，0 = 立即）
@@ -122,28 +129,80 @@ fun WelcomeAnimation(
 
         Spacer(Modifier.height(8.dp))
 
-        // 点击提示（淡入 + 轻微呼吸，引导点击）
+        // 点击提示：逐字波浪 + 天依蓝霓虹发光（只改这一行，欢迎字动画不动）。
+        // 用户反馈上一版光太淡：这次大胆拉亮——双层光晕（外层大模糊
+        // 天依蓝 + 内层亮青），亮度峰做成尖峰从左边的字流到右边的字，
+        // 字面本身也随峰变亮到近白青，整行不再压透明度呼吸。
         val hintAlpha by animateFloatAsState(
             targetValue = if (hintVisible) 1f else 0f,
             animationSpec = tween(500, easing = PcpDecelerate),
             label = "hintAlpha",
         )
-        val breath = rememberInfiniteTransition(label = "hintBreath")
-        val breathAlpha by breath.animateFloat(
-            initialValue = 1f,
-            targetValue = 0.45f,
+        val hintText = stringResource(R.string.display_tap)
+
+        val anim = rememberInfiniteTransition(label = "hintWave")
+        // 相位 0→2π 线性循环（约 2.2s 一轮）；正弦本身首尾相接，无跳变
+        val phase by anim.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * Math.PI).toFloat(),
             animationSpec = infiniteRepeatable(
-                animation = tween(1200, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
+                animation = tween(2200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
             ),
-            label = "breathAlpha",
+            label = "hintPhase",
         )
-        Text(
-            text = stringResource(R.string.display_tap),
-            style = MaterialTheme.typography.bodyMedium,
-            color = PcpColors.TextSecondary,
-            modifier = Modifier.alpha(hintAlpha * breathAlpha),
-        )
+
+        Row(
+            modifier = Modifier.alpha(hintAlpha),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            hintText.forEachIndexed { index, ch ->
+                // 相邻字相位差 0.85rad；三次方把正弦压成尖峰，
+                // 亮峰明显地从左向右逐字流过（呼吸光流动感）。
+                val raw = 0.5f + 0.5f * kotlin.math.sin(phase - index * 0.85f)
+                val peak = raw * raw * raw
+                val wave = raw
+                val charModifier = Modifier.graphicsLayer {
+                    // 只上下起伏 ±约 1.25dp（总行程 2.5dp），不缩放、不横移
+                    translationY = (0.5f - wave) * 2.5.dp.toPx()
+                }
+                androidx.compose.foundation.layout.Box(modifier = charModifier) {
+                    // 外层光晕：大模糊天依蓝，峰值时 alpha 拉满
+                    Text(
+                        text = ch.toString(),
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            shadow = androidx.compose.ui.graphics.Shadow(
+                                color = Color(0xFF39C5BB)
+                                    .copy(alpha = 0.55f + 0.45f * peak),
+                                offset = androidx.compose.ui.geometry.Offset.Zero,
+                                blurRadius = 34f + 30f * peak,
+                            ),
+                        ),
+                        color = Color(0xFF39C5BB).copy(alpha = 0.35f + 0.40f * peak),
+                    )
+                    // 内层亮字：亮青→近白青随峰流动，带一层紧致光晕
+                    Text(
+                        text = ch.toString(),
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            shadow = androidx.compose.ui.graphics.Shadow(
+                                color = Color(0xFF5FF2E2)
+                                    .copy(alpha = 0.65f + 0.35f * peak),
+                                offset = androidx.compose.ui.geometry.Offset.Zero,
+                                blurRadius = 14f + 14f * peak,
+                            ),
+                        ),
+                        color = androidx.compose.ui.graphics.lerp(
+                            Color(0xFF39C5BB),
+                            Color(0xFFD8FFFA),
+                            0.25f + peak * 0.75f,
+                        ),
+                    )
+                }
+            }
+        }
     }
 }
 

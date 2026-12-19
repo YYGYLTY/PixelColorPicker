@@ -208,7 +208,7 @@ private fun ContributorsCard() {
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
-            ContributorItem(R.drawable.avatar_astnote, "Astnote", stringResource(R.string.credits_astnote_role))
+            ContributorItem(R.drawable.avatar_astnote, "Shiron", stringResource(R.string.credits_astnote_role))
             ContributorItem(R.drawable.avatar_deepseek, "DeepSeek", stringResource(R.string.credits_deepseek_role))
             ContributorItem(R.drawable.avatar_chatgpt, "ChatGPT", stringResource(R.string.credits_chatgpt_role))
             ContributorItem(R.drawable.avatar_doubao, "Doubao", stringResource(R.string.credits_doubao_role))

@@ -35,7 +35,7 @@ val DarkOnSurface = Color(0xFFE5E1E9)
 val DarkSurfaceVariant = Color(0xFF2A2A33)
 val DarkOnSurfaceVariant = Color(0xFFCAC4CF)
 val DarkOutline = Color(0xFF948F99)
-val DarkError = Color(0xFFFFB4AB)
+val DarkError = Color(0xFFEF5350)
 
 // 编辑器专用
 val CheckerLight = Color(0xFFD9D9D9)

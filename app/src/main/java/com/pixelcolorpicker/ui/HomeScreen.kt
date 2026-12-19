@@ -1,7 +1,12 @@
 package com.pixelcolorpicker.ui
 
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -12,17 +17,20 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -37,6 +45,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Crop
+import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.Colorize
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
@@ -164,6 +176,12 @@ fun HomeScreen(
     var showSizeDialog by remember { mutableStateOf(false) }
     var sizeDialogIsWidth by remember { mutableStateOf(true) }
     var showCustomDialog by remember { mutableStateOf(false) }
+    // 二次确认对话框
+    var showClearConfirm by remember { mutableStateOf(false) }
+    // 微调控制折叠状态上提到这里：点它的箭头收起时，
+    // 上方「画布编辑 / 生成像素画」两卡一起收起（用户指定）。
+    var fineTuneExpanded by rememberSaveable { mutableStateOf(true) }
+    var pendingImportEntry by remember { mutableStateOf<HistoryEntry?>(null) }
 
     // 首页操作行（更换图片/重新裁剪/网格）显示条件：有原图，或画布上有内容（含空白画布绘制）
     val showHomeActions = viewModel.sourceBitmap != null || viewModel.croppedBitmap != null
@@ -182,6 +200,7 @@ fun HomeScreen(
         // ---------- 1. 顶部标题行（独立绘制层：动画期间不重绘） ----------
         TopHeader(
             onOpenSettings = onOpenSettings,
+            onOpenPicker = { viewModel.openPicker() },
             modifier = Modifier.graphicsLayer { },
         )
 
@@ -261,11 +280,19 @@ fun HomeScreen(
                         checked = viewModel.gridEnabled,
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.gridEnabled = !viewModel.gridEnabled
+                            viewModel.updateGridEnabled(!viewModel.gridEnabled)
                         },
                         modifier = Modifier.weight(1f),
                     )
-                    // 折叠：与三个按钮同款圆形容器，用暖橙色区分（不与三个蓝色冲突）
+                    // 清空图片：把展示框恢复成空白画布（红色，语义与「重置」一致）
+                    RoundActionButton(
+                        icon = Icons.Default.DeleteOutline,
+                        text = stringResource(R.string.clear_image),
+                        onClick = { showClearConfirm = true },
+                        accent = Color(0xFFEF5350),
+                        modifier = Modifier.weight(1f),
+                    )
+                    // 折叠：与上面同款圆形容器，用暖橙色区分
                     RoundActionButton(
                         icon = Icons.Default.ExpandLess,
                         text = stringResource(R.string.tap_to_collapse),
@@ -304,15 +331,32 @@ fun HomeScreen(
                 .graphicsLayer { },
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                // 画布编辑 + 生成像素画（两卡片间距 16dp：复刻旧版 8dp+8dp）
+                // 画布编辑 + 生成像素画：随微调控制一起收起/展开（平滑高度动画）
+                AnimatedVisibility(
+                    visible = fineTuneExpanded,
+                    enter = expandVertically(tween(260, easing = PcpDecelerate)) +
+                        fadeIn(tween(220, easing = PcpDecelerate)),
+                    exit = shrinkVertically(tween(240, easing = PcpDecelerate)) +
+                        fadeOut(tween(160)),
+                ) {
+                // 两卡片间距 16dp：复刻旧版 8dp+8dp；等高（原版式）。
+                // 标题字号两卡共享：按较长标题能放下的最大字号统一，
+                // 不能各自 autoSize——英/日生成卡缩了、编辑卡没缩，
+                // 字号就不一致了（用户实测）；中文两标题都短，保持 14sp。
+                BoxWithConstraints {
+                val titleFontSize = sharedCardTitleFontSize(
+                    editorTitle = stringResource(R.string.new_blank_canvas),
+                    generateTitle = stringResource(R.string.generate),
+                    rowWidth = maxWidth,
+                )
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    // 两卡片等高（取内容较高者），避免高度不一致
                     modifier = Modifier.height(IntrinsicSize.Min),
                 ) {
                     NewCanvasCard(
                         onClick = { viewModel.openEditor() },
                         modifier = Modifier.weight(1f).fillMaxHeight(),
+                        titleFontSize = titleFontSize,
                     )
                     GenerateCard(
                         onClick = {
@@ -329,10 +373,13 @@ fun HomeScreen(
                             }
                         },
                         modifier = Modifier.weight(1f).fillMaxHeight(),
+                        titleFontSize = titleFontSize,
                     )
                 }
+                }
+                }
 
-                Spacer(Modifier.height(16.dp))
+                if (fineTuneExpanded) Spacer(Modifier.height(16.dp))
 
                 // 微调控制
                 FineTuneCard(
@@ -344,17 +391,19 @@ fun HomeScreen(
                     onPanRight = { viewModel.panStep(0.1f, 0f) },
                     onRotateCcw = {
                         if (!viewModel.rotateStep(-90f)) {
-                            Toast.makeText(context, context.getString(R.string.rotate_square_only), Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, context.getString(R.string.rotate_need_image), Toast.LENGTH_SHORT).show()
                         }
                     },
                     onRotateCw = {
                         if (!viewModel.rotateStep(90f)) {
-                            Toast.makeText(context, context.getString(R.string.rotate_square_only), Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, context.getString(R.string.rotate_need_image), Toast.LENGTH_SHORT).show()
                         }
                     },
                     onReset = { viewModel.resetSample() },
                     dragAdjust = viewModel.dragAdjustEnabled,
                     onToggleDragAdjust = { viewModel.dragAdjustEnabled = !viewModel.dragAdjustEnabled },
+                    expanded = fineTuneExpanded,
+                    onToggleExpanded = { fineTuneExpanded = !fineTuneExpanded },
                 )
 
                 Spacer(Modifier.height(16.dp))
@@ -388,6 +437,44 @@ fun HomeScreen(
                     Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.save_to_album), fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                // [第3项] 保存到历史
+                OutlinedButton(
+                    onClick = { viewModel.saveCurrentToHistory() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Icon(
+                        Icons.Default.BookmarkAdd,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.save_to_history), fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                // [第4项] 历史记录入口（从这里可把历史像素画导入首页，直接继续用所有功能）
+                OutlinedButton(
+                    onClick = { viewModel.openHistory() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Icon(
+                        Icons.Default.History,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.history_title), fontSize = 16.sp, fontWeight = FontWeight.Medium)
                 }
             }
         }
@@ -429,6 +516,28 @@ fun HomeScreen(
             },
         )
     }
+
+    // 清空图片：二次确认
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text(stringResource(R.string.clear_image_confirm_title)) },
+            text = { Text(stringResource(R.string.clear_image_confirm_msg)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showClearConfirm = false
+                    viewModel.clearImage()
+                }) {
+                    Text(stringResource(R.string.action_confirm), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
 }
 
 // ==================== 1. 顶部标题行 ====================
@@ -436,6 +545,7 @@ fun HomeScreen(
 @Composable
 private fun TopHeader(
     onOpenSettings: () -> Unit,
+    onOpenPicker: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -482,22 +592,44 @@ private fun TopHeader(
                 ),
             )
         }
-        // 设置按钮（圆形底 + 齿轮图标；marginStart4dp / marginTop-2dp / marginEnd8dp）
+        // 取色器按钮（天依蓝小圈，靠近设置但不相接）
+        val pickerInteraction = remember { MutableInteractionSource() }
+        Box(
+            modifier = Modifier
+                .offset(y = (-2).dp)
+                .padding(end = 4.dp)
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(PcpColors.AccentPurple.copy(alpha = 0.14f))
+                .border(1.dp, PcpColors.AccentPurple.copy(alpha = 0.55f), CircleShape)
+                .clickable(interactionSource = pickerInteraction, indication = null, onClick = onOpenPicker),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Default.Colorize,
+                contentDescription = stringResource(R.string.picker_title),
+                tint = PcpColors.AccentPurple,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        // 设置按钮（同样加天依蓝小圈；marginStart4dp / marginTop-2dp / marginEnd8dp）
         val interaction = remember { MutableInteractionSource() }
         Box(
             modifier = Modifier
                 .offset(y = (-2).dp)
                 .padding(start = 4.dp, end = 8.dp)
                 .size(32.dp)
-                .circleIconBg()
+                .clip(CircleShape)
+                .background(PcpColors.AccentPurple.copy(alpha = 0.14f))
+                .border(1.dp, PcpColors.AccentPurple.copy(alpha = 0.55f), CircleShape)
                 .clickable(interactionSource = interaction, indication = null, onClick = onOpenSettings),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = Icons.Default.Settings,
                 contentDescription = stringResource(R.string.settings),
-                tint = PcpColors.TextIcon,
-                modifier = Modifier.size(20.dp),
+                tint = PcpColors.AccentPurple,
+                modifier = Modifier.size(18.dp),
             )
         }
     }
@@ -589,7 +721,7 @@ private fun SizeInput(
             .height(40.dp)
             .inputBoxBorder(radius = 6.dp)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 4.dp),
+            .padding(start = 8.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -598,17 +730,25 @@ private fun SizeInput(
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
         )
-        Spacer(Modifier.width(4.dp))
-        // 值：30dp 宽居中（支持 3 位数字如 999；两位数字约 14sp）
-        Text(
-            text = value.toString(),
-            color = PcpColors.TextPrimary,
-            fontSize = 14.sp,
-            textAlign = TextAlign.Center,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            modifier = Modifier.width(30.dp),
-        )
+        Spacer(Modifier.width(2.dp))
+        // [照抄网页端 .pcp-size-input .val]：数字区 flex:1 1 auto 吸收剩余空间，
+        // 三位数字（999）也能完整显示；箭头 flex:0 0 12dp 固定不伸缩，
+        // 两个输入框（W/H）因为宽度相同，箭头位置与大小必然一致。
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = value.toString(),
+                color = PcpColors.TextPrimary,
+                fontSize = 14.sp,
+                textAlign = TextAlign.Center,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         Icon(
             painter = painterResource(R.drawable.old_ic_arrow_down),
             contentDescription = null,
@@ -862,27 +1002,109 @@ private fun SmallSwitch(
 private fun NewCanvasCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    titleFontSize: androidx.compose.ui.unit.TextUnit = 14.sp,
+) {
+    HomeActionCard(
+        title = stringResource(R.string.new_blank_canvas),
+        hint = stringResource(R.string.new_blank_hint),
+        iconRes = R.drawable.ic_edit_canvas,
+        accent = PcpColors.AccentPurple,
+        onClick = onClick,
+        modifier = modifier,
+        titleFontSize = titleFontSize,
+    )
+}
+
+/** 功能卡片：生成像素画（主操作：发光边框内侧加一圈橙色描边，克制而醒目）。 */
+@Composable
+private fun GenerateCard(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    titleFontSize: androidx.compose.ui.unit.TextUnit = 14.sp,
+) {
+    HomeActionCard(
+        title = stringResource(R.string.generate),
+        hint = stringResource(R.string.generate_hint),
+        iconRes = R.drawable.ic_generate,
+        // 强调色：珊瑚橙（与折叠按钮同色系，暖色在蓝紫主调中自然突出）
+        accent = Color(0xFFFF8A65),
+        onClick = onClick,
+        modifier = modifier,
+        showArrow = true,
+        titleFontSize = titleFontSize,
+    )
+}
+
+/**
+ * 双卡标题共享字号：两卡等宽，标题可用宽 = 卡宽 - 左右 padding(28dp)
+ * - 图标(40dp) - 间距(12dp)，生成卡再减箭头区(6+18dp)。
+ * 从 14sp 起逐档试测两标题实际渲染宽，取两边都放得下的最大字号，
+ * 两卡用同一个——英/日长标题时两卡一起缩小，字号永远一致、不溢出。
+ */
+@Composable
+private fun sharedCardTitleFontSize(
+    editorTitle: String,
+    generateTitle: String,
+    rowWidth: Dp,
+): androidx.compose.ui.unit.TextUnit {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val cardWidth = (rowWidth - 16.dp) / 2
+    val editorAvailPx = with(density) { (cardWidth - 80.dp).toPx() }
+    val generateAvailPx = with(density) { (cardWidth - 104.dp).toPx() }
+    return remember(editorTitle, generateTitle, rowWidth, density) {
+        var size = 14f
+        while (size > 7.5f) {
+            val style = TextStyle(fontSize = size.sp, fontWeight = FontWeight.Bold)
+            val editorW = measurer.measure(
+                AnnotatedString(editorTitle), style, maxLines = 1, softWrap = false,
+            ).size.width
+            val generateW = measurer.measure(
+                AnnotatedString(generateTitle), style, maxLines = 1, softWrap = false,
+            ).size.width
+            if (editorW <= editorAvailPx && generateW <= generateAvailPx) break
+            size -= 0.5f
+        }
+        size.sp
+    }
+}
+
+/**
+ * 首页双功能卡（画布编辑 / 生成像素画）共用实现，版式恢复原版：
+ * 40dp 圆形图标 + 标题/说明上下排 + 生成卡右侧小箭头，两卡等高，
+ * 无折叠箭头（折叠统一由微调控制的箭头控制，两卡一起收起）。
+ * 两卡标题字号由 [sharedCardTitleFontSize] 统一算出（上限 14sp）：
+ * 中文保持 14sp；英/日长标题时两卡一起缩小，字号一致、不溢出。
+ */
+@Composable
+private fun HomeActionCard(
+    title: String,
+    hint: String,
+    iconRes: Int,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    showArrow: Boolean = false,
+    titleFontSize: androidx.compose.ui.unit.TextUnit = 14.sp,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val accent = PcpColors.AccentPurple
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
             .glowCardBorder(
                 radius = 18.dp,
                 backgroundColor = PcpColors.BgCardPrimary,
-                accentStroke = accent.copy(alpha = if (pressed) 0.95f else 0.75f),
+                accentStroke = accent.copy(alpha = if (pressed) 0.95f else 0.78f),
             )
             .clickable(
                 interactionSource = interaction,
-                indication = ripple(color = PcpColors.TextPrimary.copy(alpha = 0.15f)),
+                indication = ripple(color = accent.copy(alpha = 0.16f)),
                 onClick = onClick,
             )
             .padding(horizontal = 14.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // 图标：淡紫圆底 + 画笔图标
         Box(
             modifier = Modifier
                 .size(40.dp)
@@ -892,7 +1114,7 @@ private fun NewCanvasCard(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                painter = painterResource(R.drawable.ic_edit_canvas),
+                painter = painterResource(iconRes),
                 contentDescription = null,
                 tint = accent,
                 modifier = Modifier.size(21.dp),
@@ -904,94 +1126,16 @@ private fun NewCanvasCard(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
-                text = stringResource(R.string.new_blank_canvas),
+                text = title,
                 color = PcpColors.TextPrimary,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                autoSize = TextAutoSize.StepBased(
-                    minFontSize = 10.sp,
-                    maxFontSize = 14.sp,
-                    stepSize = 0.5.sp,
-                ),
-            )
-            Text(
-                text = stringResource(R.string.new_blank_hint),
-                color = PcpColors.TextSecondary,
-                fontSize = 11.sp,
-                lineHeight = 15.sp,
-                maxLines = 2,
-                autoSize = TextAutoSize.StepBased(
-                    minFontSize = 8.sp,
-                    maxFontSize = 11.sp,
-                    stepSize = 0.5.sp,
-                ),
-            )
-        }
-    }
-}
-
-/** 功能卡片：生成像素画（主操作：发光边框内侧加一圈橙色描边，克制而醒目）。 */
-@Composable
-private fun GenerateCard(
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val shape = RoundedCornerShape(18.dp)
-    // 强调色：珊瑚橙（与折叠按钮同色系，暖色在蓝紫主调中自然突出）
-    val accent = Color(0xFFFF8A65)
-    Row(
-        modifier = modifier
-            .clip(shape)
-            .glowCardBorder(
-                radius = 18.dp,
-                backgroundColor = PcpColors.BgCardPrimary,
-                accentStroke = accent.copy(alpha = if (pressed) 0.98f else 0.80f),
-            )
-            .clickable(
-                interactionSource = interaction,
-                indication = ripple(color = accent.copy(alpha = 0.18f)),
-                onClick = onClick,
-            )
-            .padding(horizontal = 14.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(accent.copy(alpha = 0.16f))
-                .border(1.dp, accent.copy(alpha = 0.50f), CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_generate),
-                contentDescription = null,
-                tint = accent,
-                modifier = Modifier.size(21.dp),
-            )
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.generate),
-                color = PcpColors.TextPrimary,
-                fontSize = 14.sp,
+                // 共享字号已保证放得下，不再各自 autoSize（会不一致）
+                fontSize = titleFontSize,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
-                autoSize = TextAutoSize.StepBased(
-                    minFontSize = 10.sp,
-                    maxFontSize = 14.sp,
-                    stepSize = 0.5.sp,
-                ),
+                softWrap = false,
             )
             Text(
-                text = stringResource(R.string.generate_hint),
+                text = hint,
                 color = PcpColors.TextSecondary,
                 fontSize = 11.sp,
                 lineHeight = 15.sp,
@@ -1003,14 +1147,15 @@ private fun GenerateCard(
                 ),
             )
         }
-        Spacer(Modifier.width(6.dp))
-        // 小箭头暗示"立即执行"
-        Icon(
-            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-            contentDescription = null,
-            tint = accent,
-            modifier = Modifier.size(18.dp),
-        )
+        if (showArrow) {
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 
@@ -1024,6 +1169,8 @@ private fun RoundActionButton(
     accent: Color = PcpColors.AccentPurple,
 ) {
     val interaction = remember { MutableInteractionSource() }
+// [修圆形被挤成椭圆] 显式锁定圆形容器 42dp 不变形：
+// 之前去掉横向 padding 后，weight 分配的宽度不足时 CircleShape 会被拉成椭圆。
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
@@ -1032,12 +1179,15 @@ private fun RoundActionButton(
                 indication = ripple(color = PcpColors.TextPrimary.copy(alpha = 0.10f)),
                 onClick = onClick,
             )
-            .padding(horizontal = 16.dp, vertical = 6.dp),
+            .padding(vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(
             modifier = Modifier
                 .size(42.dp)
+                // [修圆形被压成椭圆] 父约束过窄时 size 会被压缩，
+                // 用 requiredSize 锁定，保证永远是正圆。
+                .requiredSize(42.dp)
                 .clip(CircleShape)
                 .background(accent.copy(alpha = 0.16f))
                 .border(1.dp, accent.copy(alpha = 0.45f), CircleShape),
@@ -1051,16 +1201,20 @@ private fun RoundActionButton(
             )
         }
         Spacer(Modifier.height(6.dp))
+        // 文字固定两行高度；单行居中、双行也不超出，图标行永远对齐
         Box(
-            modifier = Modifier.height(28.dp).fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(30.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = text,
                 color = PcpColors.TextPrimary,
-                fontSize = 11.sp,
-                lineHeight = 13.sp,
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
                 maxLines = 2,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Visible,
                 textAlign = TextAlign.Center,
             )
         }
@@ -1086,12 +1240,15 @@ private fun RoundToggleButton(
                 indication = ripple(color = PcpColors.TextPrimary.copy(alpha = 0.10f)),
                 onClick = onClick,
             )
-            .padding(horizontal = 16.dp, vertical = 6.dp),
+            // [修网格显示文字掉行] 与 RoundActionButton 保持一致：
+            // 去掉横向 padding，否则 weight 分配的宽度再被 16dp×2 吃掉，
+            // 「网格显示」四个字放不下就会掉到第二行。
+            .padding(vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(
             modifier = Modifier
-                .size(42.dp)
+                .requiredSize(42.dp)
                 .clip(CircleShape)
                 .background(accent.copy(alpha = 0.10f))
                 .border(1.dp, accent.copy(alpha = 0.30f), CircleShape),
@@ -1106,14 +1263,16 @@ private fun RoundToggleButton(
         }
         Spacer(Modifier.height(6.dp))
         Box(
-            modifier = Modifier.height(28.dp).fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(30.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = text,
                 color = if (checked) PcpColors.TextPrimary else PcpColors.TextSecondary,
-                fontSize = 11.sp,
-                lineHeight = 13.sp,
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
                 maxLines = 2,
                 textAlign = TextAlign.Center,
             )
@@ -1136,6 +1295,9 @@ private fun FineTuneCard(
     onReset: () -> Unit,
     dragAdjust: Boolean,
     onToggleDragAdjust: () -> Unit,
+    // 折叠状态由 HomeScreen 持有：收起时上方两卡一起收起
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
 ) {
     // 复刻旧版：视觉圆角 16dp（bg_card_stroke）
     var showResetDialog by remember { mutableStateOf(false) }
@@ -1178,56 +1340,81 @@ private fun FineTuneCard(
                 onClick = { showResetDialog = true },
                 danger = true,
             )
+            // 折叠/展开箭头（与展示框下方折叠同款图标/配色；复用已有 expand/collapse 文案）
+            IconButton(
+                onClick = onToggleExpanded,
+                modifier = Modifier.size(32.dp),
+            ) {
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = stringResource(
+                        if (expanded) R.string.collapse else R.string.expand
+                    ),
+                    tint = PcpColors.TextSecondary,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
         }
-        Spacer(Modifier.height(16.dp))
+        // 折叠时只留标题行（拖拽调整/重置胶囊仍可点），隐藏下方微调控件
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(tween(260, easing = PcpDecelerate)) +
+                fadeIn(tween(220, easing = PcpDecelerate)),
+            exit = shrinkVertically(tween(240, easing = PcpDecelerate)) +
+                fadeOut(tween(160)),
+        ) {
+            Column {
+            Spacer(Modifier.height(16.dp))
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            // 左：放大 / 缩小（40dp 高，圆角12dp）
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                MicroButton(
-                    text = zoomInText,
-                    icon = { Icon(painterResource(R.drawable.old_ic_add), null, tint = PcpColors.TextPrimary, modifier = Modifier.size(16.dp)) },
-                    onClick = onZoomIn,
-                )
-                MicroButton(
-                    text = zoomOutText,
-                    icon = { Icon(painterResource(R.drawable.old_ic_remove), null, tint = PcpColors.TextPrimary, modifier = Modifier.size(16.dp)) },
-                    onClick = onZoomOut,
-                )
-            }
-
-            Spacer(Modifier.width(8.dp))
-
-            // 中：十字方向键（40dp 方块，中间留 40dp 空格）
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                SquareBtn(R.drawable.old_ic_arrow_up, onPanUp)
-                Row(horizontalArrangement = Arrangement.spacedBy(40.dp)) {
-                    SquareBtn(R.drawable.old_ic_arrow_left, onPanLeft)
-                    SquareBtn(R.drawable.old_ic_arrow_right, onPanRight)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                // 左：放大 / 缩小（40dp 高，圆角12dp）
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MicroButton(
+                        text = zoomInText,
+                        icon = { Icon(painterResource(R.drawable.old_ic_add), null, tint = PcpColors.TextPrimary, modifier = Modifier.size(16.dp)) },
+                        onClick = onZoomIn,
+                    )
+                    MicroButton(
+                        text = zoomOutText,
+                        icon = { Icon(painterResource(R.drawable.old_ic_remove), null, tint = PcpColors.TextPrimary, modifier = Modifier.size(16.dp)) },
+                        onClick = onZoomOut,
+                    )
                 }
-                SquareBtn(R.drawable.old_ic_arrow_down, onPanDown)
+
+                Spacer(Modifier.width(8.dp))
+
+                // 中：十字方向键（40dp 方块，中间留 40dp 空格）
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    SquareBtn(R.drawable.old_ic_arrow_up, onPanUp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(40.dp)) {
+                        SquareBtn(R.drawable.old_ic_arrow_left, onPanLeft)
+                        SquareBtn(R.drawable.old_ic_arrow_right, onPanRight)
+                    }
+                    SquareBtn(R.drawable.old_ic_arrow_down, onPanDown)
+                }
+
+                Spacer(Modifier.width(8.dp))
+
+                // 右：旋转
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MicroButton(
+                        text = ccwText,
+                        icon = { Icon(painterResource(R.drawable.old_ic_rotate_ccw), null, tint = PcpColors.TextPrimary, modifier = Modifier.size(16.dp)) },
+                        onClick = onRotateCcw,
+                    )
+                    MicroButton(
+                        text = cwText,
+                        icon = { Icon(painterResource(R.drawable.old_ic_rotate_cw), null, tint = PcpColors.TextPrimary, modifier = Modifier.size(16.dp)) },
+                        onClick = onRotateCw,
+                    )
+                }
             }
-
-            Spacer(Modifier.width(8.dp))
-
-            // 右：旋转
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                MicroButton(
-                    text = ccwText,
-                    icon = { Icon(painterResource(R.drawable.old_ic_rotate_ccw), null, tint = PcpColors.TextPrimary, modifier = Modifier.size(16.dp)) },
-                    onClick = onRotateCcw,
-                )
-                MicroButton(
-                    text = cwText,
-                    icon = { Icon(painterResource(R.drawable.old_ic_rotate_cw), null, tint = PcpColors.TextPrimary, modifier = Modifier.size(16.dp)) },
-                    onClick = onRotateCw,
-                )
             }
         }
 
@@ -1435,12 +1622,14 @@ private fun SquareBtn(
 
 // ==================== 6. 算法选择 ====================
 
+// 顺序（用户指定）：非自定义算法从后往前排，自定义仍在最后；
+// 默认选中第一个 Average。枚举本身不动，存量选择按枚举值映射不受影响。
 private val ALGORITHMS = listOf(
-    PixelAlgorithm.Nearest to R.string.algo_nearest,
-    PixelAlgorithm.Bilinear to R.string.algo_bilinear,
-    PixelAlgorithm.Bicubic to R.string.algo_bicubic,
-    PixelAlgorithm.Lanczos to R.string.algo_lanczos,
     PixelAlgorithm.Average to R.string.algo_average,
+    PixelAlgorithm.Lanczos to R.string.algo_lanczos,
+    PixelAlgorithm.Bicubic to R.string.algo_bicubic,
+    PixelAlgorithm.Bilinear to R.string.algo_bilinear,
+    PixelAlgorithm.Nearest to R.string.algo_nearest,
     PixelAlgorithm.Custom to R.string.algo_custom,
 )
 

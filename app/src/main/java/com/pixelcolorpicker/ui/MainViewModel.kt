@@ -13,10 +13,17 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pixelcolorpicker.R
 import com.pixelcolorpicker.image.BitmapLoader
+import com.pixelcolorpicker.image.PickerImageSource
+import com.pixelcolorpicker.codec.PaletteCodec
+import com.pixelcolorpicker.image.ColorQuantizer
 import com.pixelcolorpicker.image.PixelAlgorithm
 import com.pixelcolorpicker.image.Pixelator
+import com.pixelcolorpicker.model.PaletteGroups
 import com.pixelcolorpicker.model.PixelArt
 import com.pixelcolorpicker.model.PixelGrid
+import com.pixelcolorpicker.model.PixelNoise
+import com.pixelcolorpicker.ui.components.PRESET_PALETTE
+import com.pixelcolorpicker.ui.components.PixelCanvasViewState
 import com.pixelcolorpicker.util.DebugLog
 import com.pixelcolorpicker.util.PngExporter
 import kotlinx.coroutines.Dispatchers
@@ -24,12 +31,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.runtime.mutableFloatStateOf
 
 /** 底部导航 Tab。 */
 enum class Tab { Home, Palette, Code, About }
 
 /** 全屏子页面。 */
-enum class SubScreen { None, Crop, Editor, Settings, History }
+enum class SubScreen { None, Crop, Editor, Settings, History, Picker }
 
 /** 编辑器工具。 */
 enum class EditorTool { Pencil, Eraser, Eyedropper, Fill }
@@ -71,8 +79,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 true
             }
             SubScreen.History -> {
-                // 从历史返回编辑器
-                subScreen = SubScreen.Editor
+                // [修 bug] 从历史返回时回到「进来之前所在的位置」：
+                // 首页进来 → 回首页；编辑器进来 → 回编辑器。
+                // 原来无条件回 Editor，导致首页点历史再返回会跳到画布编辑。
+                subScreen = historyReturnTo
+                true
+            }
+            SubScreen.Picker -> {
+                // [第4项] 从画布编辑进来的，退出取色器要回到编辑器
+                subScreen = pickerReturnTo
                 true
             }
         }
@@ -91,6 +106,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var canvasHeight by mutableStateOf(prefs.getInt("canvas_height", 16).coerceIn(1, MAX_CANVAS_SIZE))
         private set
+
+    /**
+     * 生成像素画时的画布尺寸快照（0 = 尚无生成结果）。
+     * 生成后、重新裁剪前改画布尺寸只记录新值，展示/色板/编码
+     * 仍按快照走，画面不变（见 [GeneratedCanvas]）。
+     */
+    var generatedCanvasWidth by mutableIntStateOf(0)
+        private set
+    var generatedCanvasHeight by mutableIntStateOf(0)
+        private set
+
+    /**
+     * 展示框与已生成结果应使用的画布宽（已生成时冻结为生成尺寸；
+     * 旋转 90°/270° 时与高互换，见 [GeneratedCanvas.effectiveSize]）。
+     */
+    val displayCanvasWidth: Int
+        get() = GeneratedCanvas.effectiveSize(
+            isPixelated, generatedCanvasWidth, generatedCanvasHeight,
+            canvasWidth, canvasHeight, rotation,
+        ).first
+
+    /** 展示框与已生成结果应使用的画布高（规则同 [displayCanvasWidth]）。 */
+    val displayCanvasHeight: Int
+        get() = GeneratedCanvas.effectiveSize(
+            isPixelated, generatedCanvasWidth, generatedCanvasHeight,
+            canvasWidth, canvasHeight, rotation,
+        ).second
 
     /** 选图裁剪后是否自动生成像素画（设置项，持久化；默认关闭）。 */
     var autoGenerate by mutableStateOf(prefs.getBoolean("auto_generate", false))
@@ -129,36 +171,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * 设置画布尺寸。
      *
-     * 已生成像素画时：
-     *  - **同比例**（如 16×16 → 32×32）：直接重新采样成新尺寸的像素画 ✓
-     *  - **不同比例**（如 16×16 → 1×999）：不改变画面，仅记录新比例，提示用户重新框选
+     * 已生成像素画时：同比例改大小立即按新尺寸重新生成
+     * （保留缩放/平移/旋转等调整，无需再点「生成」）；
+     * 改比例则只记录新尺寸，展示框画面保持生成时的样子不变，
+     * 重新裁剪并生成后才按新尺寸走。
      *
-     * @return true=同比例已重采样；false=比例不同（需要重新框选）
+     * @return true=已生效；false=已记录但需重新框选才生效
      */
     fun setCanvasSize(w: Int, h: Int): Boolean {
         val nw = w.coerceIn(1, MAX_CANVAS_SIZE)
         val nh = h.coerceIn(1, MAX_CANVAS_SIZE)
-        if (nw == canvasWidth && nh == canvasHeight) return true
-        val hadArt = isPixelated && croppedBitmap != null
-        if (hadArt) {
-            // 已生成像素画：判断是否同比例
-            val sameRatio = canvasWidth.toLong() * nh == canvasHeight.toLong() * nw
-            canvasWidth = nw
-            canvasHeight = nh
-            saveCanvasSize()
-            recordSizeHistory()
-            if (sameRatio) {
-                // 同比例：直接按新尺寸重新采样（像素画等比缩放，不变形）
-                onImageParamsChanged()
-                return true
-            }
-            // 不同比例：保持画面不变，仅记录比例（下次裁剪使用），由调用方提示重新框选
-            return false
+        if (nw == canvasWidth && nh == canvasHeight) {
+            return !GeneratedCanvas.sizeChangeNeedsRecrop(
+                isPixelated, generatedCanvasWidth, generatedCanvasHeight, nw, nh,
+            )
         }
         canvasWidth = nw
         canvasHeight = nh
         saveCanvasSize()
         recordSizeHistory()
+        if (isPixelated && croppedBitmap != null) {
+            if (GeneratedCanvas.sameRatio(generatedCanvasWidth, generatedCanvasHeight, nw, nh)) {
+                // 同比例改大小：立即按新尺寸重新生成（防抖合并连改），
+                // 保留用户当前的缩放/平移/旋转，不用再点「生成」。
+                // 不计生成次数（不是用户点生成）；自动保存历史与 generate() 一致。
+                generatedCanvasWidth = nw
+                generatedCanvasHeight = nh
+                refreshPreviewDebounced()
+                gridDirty = true
+                pixelGrid = null
+                if (autoSaveHistory) {
+                    ensurePixelGrid()
+                }
+                return true
+            }
+            // 改比例：冻结展示，不重采样、不动画面；新尺寸等重新裁剪后生效
+            return false
+        }
         onImageParamsChanged()
         return true
     }
@@ -255,8 +304,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var isPixelated by mutableStateOf(false)
         private set
 
-    /** 是否已显示网格。 */
-    var gridEnabled by mutableStateOf(true)
+    /** 是否已显示网格（默认关闭；用户开关后记住选择）。 */
+    var gridEnabled by mutableStateOf(prefs.getBoolean("grid_enabled", false))
+        private set
+
+    fun updateGridEnabled(enabled: Boolean) {
+        gridEnabled = enabled
+        prefs.edit().putBoolean("grid_enabled", enabled).apply()
+    }
 
     /** 首页初始展开动画是否已播放（复刻旧版 Fragment 行为：只在首次进入时播放）。 */
     var homeIntroPlayed by mutableStateOf(false)
@@ -325,7 +380,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 当前算法（默认最近邻：保留像素、清晰锐利、速度最快）。 */
-    var algorithm by mutableStateOf(PixelAlgorithm.Nearest)
+    var algorithm by mutableStateOf(PixelAlgorithm.Average)
         private set
 
     /** 自定义算法：采样内核（最近邻/双线性/双三次/Lanczos）。 */
@@ -364,6 +419,367 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var previewOffsetY by mutableStateOf(0f)
         private set
 
+    // ==================== 拖动实时预览（V5 优化） ====================
+
+    /** fast 模式复用的 Bitmap（只创建一次，后续 setPixels 复用），避免每帧 createBitmap 抖动。 */
+    private var reusableFastPreview: Bitmap? = null
+
+    /** fast 预览对应的参数签名（与全质量预览签名比较，决定绘制哪张，见 PreviewSelection）。 */
+    @Volatile
+    private var fastPreviewSignature: FloatArray? = null
+
+    /** 预览帧号：fast 复用同一 Bitmap 时引用不变，靠它强制重绘。 */
+    var previewFrame by mutableIntStateOf(0)
+        private set
+
+    /**
+     * 同步快速预览：拖动手势回调里直接调用，不走协程、不产生新 Bitmap。
+     * 网页端 dragAdjustBy 后立即同步 drawPreview(true)，这里照抄。
+     */
+    fun computePreviewFastSync(): Boolean {
+        val src = croppedBitmap ?: return false
+        // [性能] 上一帧还没算完就直接丢弃本次请求，避免单线程队列积压
+        // （自定义 8×8 平滑时每帧要算上百万次采样，积压会让整个 UI 卡死）。
+        if (!fastBusy.compareAndSet(false, true)) return false
+        try {
+            return computePreviewFastSyncInternal(src)
+        } finally {
+            fastBusy.set(false)
+        }
+    }
+
+    /** fast 通道忙碌标记（丢弃过期帧，而不是排队）。 */
+    private val fastBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun computePreviewFastSyncInternal(src: Bitmap): Boolean {
+        val srcPixels = getSourcePixels(src) ?: return false
+        val s = scale
+        val ox = offsetX
+        val oy = offsetY
+        val rot = rotation
+        // [性能] 拖动中降低重采样密度：
+        // 自定义算法的采样次数是 samples²，8×8 = 64 次/像素。
+        // 拖动预览按 4 采样封顶（16 次/像素），松手后再按用户设定精确重算。
+        val isCustom = algorithm == PixelAlgorithm.Custom
+        val dragSamples = if (isCustom) customSamples.coerceAtMost(4) else customSamples
+        val (pw, ph) = Pixelator.previewSize(displayCanvasWidth, displayCanvasHeight, PREVIEW_MAX_EDGE_FAST)
+        // [一致性] fast 通道也要应用色板上限，否则拖动中颜色数会突然变多
+        val capSnapshot = paletteMaxColors
+        val px = try {
+            val raw = Pixelator.pixelate(
+                src = srcPixels,
+                srcW = src.width,
+                srcH = src.height,
+                outW = pw,
+                outH = ph,
+                scale = s,
+                offsetX = ox,
+                offsetY = oy,
+                rotationDeg = rot,
+                algorithm = algorithm,
+                customKernel = customKernel,
+                customSamples = dragSamples,
+            )
+            if (capSnapshot >= 1) {
+                val mapping = ColorQuantizer.buildMapping(raw, capSnapshot)
+                if (mapping.isNotEmpty()) ColorQuantizer.applyMapping(raw, mapping)
+            }
+            raw
+        } catch (t: Throwable) {
+            return false
+        }
+        var reusable = reusableFastPreview
+        if (reusable == null || reusable.isRecycled ||
+            reusable.width != pw || reusable.height != ph) {
+            reusable?.recycle()
+            reusable = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
+            reusableFastPreview = reusable
+        }
+        reusable.setPixels(px, 0, pw, 0, 0, pw, ph)
+        fastPreviewSignature = PreviewSelection.signature(
+            s, ox, oy, rot, algorithm.ordinal, customKernel.ordinal,
+            customSamples, capSnapshot, displayCanvasWidth, displayCanvasHeight,
+        )
+        previewScale = s
+        previewOffsetX = ox
+        previewOffsetY = oy
+        previewRotation = rot
+        return true
+    }
+
+    /**
+     * [修「拖拽后画面变糊」] 手势结束后把快通道的 256px 结果升级回 1024px 全质量。
+     *
+     * 之前只有按钮操作会走 scheduleQualityUpgrade，拖拽手势完全没有收尾，
+     * 于是画面会一直停在 256px 的低清预览上（表现为整体发糊、像素格变软）。
+     */
+    fun upgradePreviewQualityNow() {
+        if (!isPixelated || croppedBitmap == null) return
+        dragInProgress = false
+        scheduleQualityUpgrade()
+    }
+
+    /**
+     * 绘制层应使用的 fast 预览：参数签名与全质量预览相同时返回 null，
+     * 让绘制回退到 1024 全质量图，避免 256 fast 图长期遮挡（拖拽后变糊）。
+     */
+    fun fastPreviewBitmap(): Bitmap? {
+        val bmp = reusableFastPreview?.takeIf { !it.isRecycled } ?: return null
+        val p = previewParams
+        val fullSignature = if (p != null && pixelPreview != null) {
+            PreviewSelection.signature(
+                p[0], p[1], p[2], p[3],
+                (previewAlgo ?: algorithm).ordinal,
+                (previewCustomKernel ?: customKernel).ordinal,
+                previewCustomSamples, previewColorCap,
+                previewCanvasWidth, previewCanvasHeight,
+            )
+        } else {
+            null
+        }
+        return if (PreviewSelection.shouldUseFastPreview(fastPreviewSignature, fullSignature)) bmp else null
+    }
+
+    fun bumpPreviewFrame() {
+        previewFrame++
+    }
+
+    // ==================== 编码列设置（第 3 项 / 第 5 项） ====================
+
+    /** 列编码模式：特殊 16 色（默认，兼容旧版）或 通用 18 色。 */
+    var columnMode by mutableStateOf(PaletteCodec.ColumnMode.SPECIAL_16)
+        private set
+
+    /** 起始格（1-based，含）。 */
+    var columnStartCell by mutableStateOf(1)
+        private set
+
+    /** 结束格（1-based，含）。 */
+    var columnEndCell by mutableStateOf(18)
+        private set
+
+    fun updateColumnMode(mode: PaletteCodec.ColumnMode) {
+        columnMode = mode
+        prefs.edit().putString("column_mode", mode.name).apply()
+        columnStartCell = 1
+        columnEndCell = if (mode == PaletteCodec.ColumnMode.SPECIAL_16) 16 else 18
+        prefs.edit().putInt("column_start", columnStartCell).apply()
+        prefs.edit().putInt("column_end", columnEndCell).apply()
+    }
+
+    /**
+     * 设置起止格。编码最多 18 色，所以 (end - start + 1) <= 18 必须成立：
+     *  - 改 start 时，end 保持，start 不能小于 end - 17
+     *  - 改 end 时，start 保持，end 不能大于 start + 17
+     */
+    /**
+     * 设置起止格。约束：(end - start + 1) <= 18。
+     *
+     * [改为「谁被改谁优先」] 之前是「另一个不动、把被改的推回去」，
+     * 导致「起原本是 800，想输入 1 却被弹回 800」。
+     * 现在的语义：
+     *  - 改 start：start 用输入值；若与 end 的跨度超限（或 end < start），
+     *              end 自动跟随为 start + 跨度 - 1（例：800~817 输入起=1 → 1~18）。
+     *  - 改 end  ：end 用输入值；若跨度超限，start 自动回推（例：1~18 输入止=999 → 982~999）。
+     *  - 跨度未超限时，另一个值保持不动（点 ± 微调仍然只动一个）。
+     *
+     * @param keepSpan 供「自动跳转」使用：跳转时不要覆盖用户设定的跨度。
+     */
+    fun updateColumnRange(start: Int, end: Int, keepSpan: Boolean = false) {
+        val maxSpan = 18
+        val lineLength = if (sampleAxis == PaletteCodec.SampleAxis.COLUMN) {
+            displayCanvasHeight
+        } else {
+            displayCanvasWidth
+        }.coerceAtLeast(1)
+
+        val startChanged = (start != columnStartCell)
+        var s0: Int
+        var e0: Int
+
+        if (startChanged) {
+            // ---------- 以 start 为准 ----------
+            s0 = start.coerceIn(1, lineLength)
+            val rawEnd = end.coerceIn(1, lineLength)
+            e0 = if (rawEnd < s0 || rawEnd - s0 + 1 > maxSpan) {
+                // 反向或超限 → end 跟随 start，跨度取用户此前的跨度
+                (s0 + desiredSpan.coerceIn(1, maxSpan) - 1).coerceAtMost(lineLength)
+            } else {
+                rawEnd
+            }
+            // end 被画布长度截断时，保证 start 仍是输入值
+            if (e0 < s0) e0 = s0
+            s0 = s0.coerceAtMost(e0)
+            if (e0 - s0 + 1 > maxSpan) s0 = (e0 - maxSpan + 1).coerceAtLeast(1)
+        } else {
+            // ---------- 以 end 为准 ----------
+            e0 = end.coerceIn(1, lineLength)
+            val rawStart = start.coerceIn(1, lineLength)
+            s0 = if (rawStart > e0 || e0 - rawStart + 1 > maxSpan) {
+                // 反向或超限 → start 回推，跨度取用户此前的跨度
+                (e0 - desiredSpan.coerceIn(1, maxSpan) + 1).coerceAtLeast(1)
+            } else {
+                rawStart
+            }
+            s0 = s0.coerceIn(1, e0)
+            if (e0 - s0 + 1 > maxSpan) e0 = (s0 + maxSpan - 1).coerceAtMost(lineLength)
+        }
+
+        // 最终兜底
+        s0 = s0.coerceIn(1, lineLength)
+        e0 = e0.coerceIn(s0, lineLength)
+        if (e0 - s0 + 1 > maxSpan) e0 = (s0 + maxSpan - 1).coerceAtMost(lineLength)
+        if (e0 - s0 + 1 > maxSpan) s0 = (e0 - maxSpan + 1).coerceAtLeast(1)
+
+        // 记录实际跨度（自动跳转时保持用户原设定，不被剪掉的尾巴影响）
+        if (!keepSpan) {
+            desiredSpan = (e0 - s0 + 1).coerceIn(1, maxSpan)
+            prefs.edit().putInt("column_span", desiredSpan).apply()
+        }
+        columnStartCell = s0
+        columnEndCell = e0
+        prefs.edit().putInt("column_start", s0).apply()
+        prefs.edit().putInt("column_end", e0).apply()
+    }
+
+    /**
+     * [第2项] 自动跳转：把起止格整体向后平移一个窗口长度。
+     *
+     * 例：1~18 → 19~37；1~9 → 10~19。
+     * 若下一次会超出末尾，则循环回 1 开始（方便反复扫全图）。
+     */
+    fun jumpRangeNext() {
+        val lineLength = if (sampleAxis == PaletteCodec.SampleAxis.COLUMN) {
+            displayCanvasHeight
+        } else {
+            displayCanvasWidth
+        }.coerceAtLeast(1)
+        // [修正] 用「用户想要的跨度」而不是当前夹紧后的跨度，
+        // 否则小画布（如高 20 而窗口 18）上会 18 → 2 → 2 越跳越小。
+        val span = desiredSpan.coerceIn(1, 18)
+        val nextStart = columnEndCell + 1
+        if (nextStart > lineLength) {
+            // 已到末尾 → 回到开头
+            updateColumnRange(1, 1 + span - 1, keepSpan = true)
+        } else {
+            updateColumnRange(nextStart, nextStart + span - 1, keepSpan = true)
+        }
+    }
+
+    /** [第2项] 自动跳转：整体向前平移一个窗口长度（到 1 之前则跳到末尾窗口）。 */
+    fun jumpRangePrev() {
+        val lineLength = if (sampleAxis == PaletteCodec.SampleAxis.COLUMN) {
+            displayCanvasHeight
+        } else {
+            displayCanvasWidth
+        }.coerceAtLeast(1)
+        val span = desiredSpan.coerceIn(1, 18)
+        val prevEnd = columnStartCell - 1
+        if (prevEnd < 1) {
+            // 已到开头 → 跳到末尾窗口
+            updateColumnRange(lineLength - span + 1, lineLength, keepSpan = true)
+        } else {
+            updateColumnRange(prevEnd - span + 1, prevEnd, keepSpan = true)
+        }
+    }
+
+    /** 用户设定的窗口跨度（1~18）。跳转时用它，避免被夹紧后跨度缩水。 */
+    private var desiredSpan: Int = 18
+
+    // ==================== [第3项] 编码方向：按列 / 按行 ====================
+
+    /** 取样方向：按列（旧版）或按行。 */
+    var sampleAxis by mutableStateOf(
+        run {
+            val raw = prefs.getString("sample_axis", PaletteCodec.SampleAxis.COLUMN.name)
+            try {
+                PaletteCodec.SampleAxis.valueOf(raw ?: PaletteCodec.SampleAxis.COLUMN.name)
+            } catch (t: Throwable) {
+                PaletteCodec.SampleAxis.COLUMN
+            }
+        }
+    )
+        private set
+
+    fun updateSampleAxis(axis: PaletteCodec.SampleAxis) {
+        if (sampleAxis == axis) return
+        sampleAxis = axis
+        prefs.edit().putString("sample_axis", axis.name).apply()
+        // 切换方向后，区间上限按新方向的线长度重新夹紧
+        val lineLength = if (axis == PaletteCodec.SampleAxis.COLUMN) displayCanvasHeight else displayCanvasWidth
+        val len = lineLength.coerceAtLeast(1)
+        val s = columnStartCell.coerceIn(1, len)
+        val e = columnEndCell.coerceIn(s, len)
+        updateColumnRange(s, e)
+    }
+
+    /** 当前方向下的「条数」：按列 = 画布宽，按行 = 画布高。 */
+    val codeLineCount: Int
+        get() = if (sampleAxis == PaletteCodec.SampleAxis.COLUMN) displayCanvasWidth else displayCanvasHeight
+
+    // ==================== 色板颜色数上限（第 6 项） ====================
+
+    /** 色板最多保留多少种颜色。0 = 不限制（默认）。 */
+    var paletteMaxColors by mutableStateOf(0)
+        private set
+
+    fun updatePaletteMaxColors(n: Int) {
+        paletteMaxColors = n.coerceIn(0, 99999)
+        prefs.edit().putInt("palette_max_colors", paletteMaxColors).apply()
+        gridDirty = true
+        pixelGrid = null
+        // [严重 bug 修复] 清掉预览像素缓存，强制按新上限重算；
+        // 否则 cachedGridForCurrent 可能命中旧数据，色板看起来「没变化」。
+        previewPixels = null
+        previewParams = null
+        previewColorCap = -1
+        if (isPixelated && croppedBitmap != null) {
+            refreshPreviewDebounced()
+        }
+    }
+
+    /** 把色板上限恢复为「不限制」（0）。换图时调用。 */
+    fun resetPaletteMaxColors() {
+        if (paletteMaxColors == 0) return
+        paletteMaxColors = 0
+        prefs.edit().putInt("palette_max_colors", 0).apply()
+        gridDirty = true
+        pixelGrid = null
+        previewPixels = null
+        previewParams = null
+        previewColorCap = -1
+    }
+
+    // ==================== 自动保存历史（设置项，默认关闭） ====================
+
+    /** 是否在每次生成像素画后自动保存到历史。 */
+    var autoSaveHistory by mutableStateOf(prefs.getBoolean("auto_save_history", false))
+
+    fun updateAutoSaveHistory(enabled: Boolean) {
+        autoSaveHistory = enabled
+        prefs.edit().putBoolean("auto_save_history", enabled).apply()
+    }
+
+    /** 生成完成后，若开启了自动保存则写入历史（内容未变则跳过，避免重复堆积）。 */
+    private fun autoSaveIfNeeded() {
+        if (!autoSaveHistory) return
+        val grid = pixelGrid ?: return
+        if (grid.pixels.isEmpty()) return
+        val px = grid.pixels.copyOf()
+        val saved = lastAutoSavedPixels
+        if (saved != null && px.contentEquals(saved)) return
+        val file = persistHistory(px, grid.width, grid.height) ?: return
+        lastAutoSavedPixels = px
+        lastAutoSavedFile = file
+        // [修 bug] 直接刷新列表。原来的 refreshHistoryQuiet 在「列表本来为空」
+        // 时会提前 return，导致自动保存后历史页看不到新记录。
+        runCatching { refreshHistory() }
+    }
+
+    /** 上一次自动保存的像素（用于去重）。 */
+    private var lastAutoSavedPixels: IntArray? = null
+    private var lastAutoSavedFile: java.io.File? = null
+
     /** 当前预览 Bitmap 对应的采样旋转。 */
     var previewRotation by mutableStateOf(0f)
         private set
@@ -380,10 +796,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var previewPixelsW = 0
     private var previewPixelsH = 0
     private var previewPixelsSrc: Bitmap? = null
+    /** 该份预览像素计算时所用的色板上限（用于判断缓存是否仍然有效）。 */
+    private var previewColorCap: Int = -1
     private var previewParams: FloatArray? = null
     private var previewAlgo: PixelAlgorithm? = null
     private var previewCustomKernel: PixelAlgorithm? = null
     private var previewCustomSamples = 0
+    /** 全质量预览计算时的画布尺寸（签名比较用；画布改尺寸后旧预览不能算同参数）。 */
+    private var previewCanvasWidth = 0
+    private var previewCanvasHeight = 0
 
     /** 完整分辨率像素网格（色板 / 编码 / 导出使用）。 */
     var pixelGrid by mutableStateOf<PixelGrid?>(null)
@@ -411,6 +832,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun loadImage(uri: Uri) {
         DebugLog.log("loadImage: start uri=$uri")
         isLoading = true
+        // [需求] 每次重新选择图片，色板上限都回到「不限制」
+        resetPaletteMaxColors()
         viewModelScope.launch {
             val bitmap = withContext(Dispatchers.IO) {
                 try {
@@ -436,6 +859,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 pixelGrid = null
                 gridDirty = true
                 isPixelated = false
+                generatedCanvasWidth = 0
+                generatedCanvasHeight = 0
                 isLoading = false
                 subScreen = SubScreen.Crop
             } else {
@@ -467,6 +892,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         srcPixelsCache = null
         srcPixelsCacheFor = null
         isPixelated = false // 先关，避免 resetTransform 触发旧图刷新
+        generatedCanvasWidth = 0
+        generatedCanvasHeight = 0
         resetTransform()
         pixelPreview?.recycle()
         pixelPreview = null
@@ -477,6 +904,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // 自动生成（复刻旧版 cropLauncher 回调 → generatePixelArt；可在设置中关闭）
         recordSizeHistory()
         if (autoGenerate) {
+            generatedCanvasWidth = canvasWidth
+            generatedCanvasHeight = canvasHeight
             isPixelated = true
             refreshPreviewDebounced()
         }
@@ -489,8 +918,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 方向键：每次移动 0.1 比例（复刻旧版 MOVE_STEP_RATIO）。 */
     fun panStep(dx: Float, dy: Float) {
         val src = requireImage() ?: return
-        val nx = offsetX + dx
-        val ny = offsetY + dy
+        // [修旋转后方向错] 屏幕方向需反旋转到源图坐标系（与 dragAdjustBy 一致）
+        val rot = rotation * Math.PI.toFloat() / 180f
+        val ddx: Float
+        val ddy: Float
+        if (rot == 0f) {
+            ddx = dx; ddy = dy
+        } else {
+            val c = kotlin.math.cos(-rot)
+            val s = kotlin.math.sin(-rot)
+            ddx = dx * c - dy * s
+            ddy = dx * s + dy * c
+        }
+        val nx = offsetX + ddx
+        val ny = offsetY + ddy
         if (isOutOfBounds(nx, ny, src)) {
             Toast.makeText(
                 getApplication(),
@@ -501,7 +942,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         offsetX = nx
         offsetY = ny
-        onImageParamsChanged()
+        onImageParamsChanged(realtime = true)
     }
 
     /** 拖拽调整模式：开启后可在预览框内拖动调整图片区域并重新生成。 */
@@ -510,13 +951,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 拖拽调整无空间提示的时间戳（2.5 秒内只提示一次）。 */
     private var lastDragHintAt = 0L
 
-    /** 拖拽调整：把预览框内的拖动像素量换算为采样偏移并重新生成像素画（内容跟随手指）。 */
-    fun dragAdjustBy(dxPx: Float, dyPx: Float, boxW: Float, boxH: Float) {
-        val src = requireImage() ?: return
-        if (boxW <= 0f || boxH <= 0f) return
+    /**
+     * 拖拽调整：把预览框内的拖动像素量换算为采样偏移并重新生成像素画（内容跟随手指）。
+     * @return 参数是否真的变了。无可移动空间/已到边界时返回 false，
+     *         调用方不要因此跑 fast 预览——否则位置没动画面却降到 256 变糊。
+     */
+    fun dragAdjustBy(dxPx: Float, dyPx: Float, boxW: Float, boxH: Float): Boolean {
+        val src = requireImage() ?: return false
+        if (boxW <= 0f || boxH <= 0f) return false
         val srcW = src.width.toFloat()
         val srcH = src.height.toFloat()
-        val targetRatio = canvasWidth.toFloat() / canvasHeight.toFloat()
+        // [修旋转后拖拽范围错] 旋转 90°/270° 时，采样窗口的宽高比要取倒数，
+        // 否则窗口方向反了、limit 也算错，导致拖不动或拖出界。
+        val rotated = ((rotation % 180f) + 180f) % 180f != 0f
+        val rawRatio = displayCanvasWidth.toFloat() / displayCanvasHeight.toFloat()
+        val targetRatio = if (rotated) 1f / rawRatio else rawRatio
         val maxWinW: Float
         val maxWinH: Float
         if (srcW / srcH > targetRatio) {
@@ -541,31 +990,108 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     Toast.LENGTH_SHORT,
                 ).show()
             }
-            return
+            return false
         }
         // 先把当前偏移约束到合法范围，再叠加拖动增量（内容跟随手指）
         offsetX = offsetX.coerceIn(-limX, limX)
         offsetY = offsetY.coerceIn(-limY, limY)
-        val dOffX = -(dxPx / boxW) * (winW / srcW)
-        val dOffY = -(dyPx / boxH) * (winH / srcH)
-        val nx = (offsetX + dOffX).coerceIn(-limX, limX)
+        // [修旋转后拖拽方向反] 屏幕拖拽量是「屏幕坐标」，offsetX/offsetY 是「源图坐标」。
+        // 图片旋转 rot 度后，两者相差 -rot 的旋转，必须反旋转回来。
+        val rotRad = rotation * Math.PI.toFloat() / 180f
+        val ddx: Float
+        val ddy: Float
+        if (rotRad == 0f) {
+            ddx = dxPx; ddy = dyPx
+        } else {
+            val c = kotlin.math.cos(-rotRad)
+            val s = kotlin.math.sin(-rotRad)
+            ddx = dxPx * c - dyPx * s
+            ddy = dxPx * s + dyPx * c
+        }
+        val dOffX = -(ddx / boxW) * (winW / srcW)
+        val dOffY = -(ddy / boxH) * (winH / srcH)
+        var nx = (offsetX + dOffX).coerceIn(-limX, limX)
         val ny = (offsetY + dOffY).coerceIn(-limY, limY)
-        if (nx == offsetX && ny == offsetY) return
+        if (nx == offsetX && ny == offsetY) return false
         offsetX = nx
         offsetY = ny
-        onImageParamsChanged()
+        // onImageParamsChanged(realtime) 内部已防抖排好停手后的全质量升级
+        onImageParamsChanged(realtime = true)
+        dragInProgress = true
+        return true
     }
 
-    /** 拖拽调整：双指捏合缩放采样区域，并重新生成像素画。 */
-    fun dragAdjustZoom(factor: Float) {
-        val src = requireImage() ?: return
+    /** 手势是否正在拖动中（拖动期间跳过全质量重算）。 */
+    @Volatile
+    private var dragInProgress = false
+
+    /**
+     * [性能] 拖动预览模式：true 时绘制层用「已有预览位图 + 几何偏移」直接出画面，
+     * 完全不做像素化重采样。
+     *
+     * 之前即使压到 256px + 4 采样，自定义 8×8 单帧仍要十几毫秒，
+     * 手势每帧都触发 → 依然掉帧卡顿。
+     * 现在拖动期间「零计算」，跟手性由 GPU 的位图平移保证；松手后再精确重算。
+     */
+    var dragPreviewMode by mutableStateOf(false)
+        private set
+
+    fun updateDragPreviewMode(on: Boolean) {
+        dragPreviewMode = on
+    }
+
+    /**
+     * 拖动开始时的预览基准参数（绘制层据此计算位移差）。
+     */
+    var dragBaseOffsetX by mutableFloatStateOf(0f)
+        private set
+    var dragBaseOffsetY by mutableFloatStateOf(0f)
+        private set
+    var dragBaseScale by mutableFloatStateOf(1f)
+        private set
+
+    /** 拖动预览兜底计时器：手指抬起后没有回调，用「无新事件 260ms」自动退出。 */
+    private var dragExitJob: Job? = null
+
+    /** 开始拖动预览：记录当前基准。 */
+    fun beginDragPreview() {
+        if (!dragPreviewMode) {
+            dragBaseOffsetX = previewOffsetX
+            dragBaseOffsetY = previewOffsetY
+            dragBaseScale = previewScale
+            dragPreviewMode = true
+        }
+        dragInProgress = true
+        // 重置兜底计时：每次手势事件都会刷新，停手 260ms 后自动退出并精确重算
+        dragExitJob?.cancel()
+        dragExitJob = viewModelScope.launch {
+            delay(260)
+            dragPreviewMode = false
+            dragInProgress = false
+            computePreview()
+        }
+    }
+
+    /** 结束拖动预览：回到精确重算。 */
+    fun endDragPreview() {
+        dragExitJob?.cancel()
+        dragPreviewMode = false
+        dragInProgress = false
+        scheduleQualityUpgrade()
+    }
+
+    /** 拖拽调整：双指捏合缩放采样区域，并重新生成像素画。@return 参数是否变了。 */
+    fun dragAdjustZoom(factor: Float): Boolean {
+        val src = requireImage() ?: return false
         val ns = (scale * factor).coerceIn(MIN_SAMPLE_SCALE, MAX_SAMPLE_SCALE)
-        if (ns == scale) return
+        if (ns == scale) return false
         scale = ns
         // 缩放后把偏移重新约束到合法范围
         val srcW = src.width.toFloat()
         val srcH = src.height.toFloat()
-        val targetRatio = canvasWidth.toFloat() / canvasHeight.toFloat()
+        val rotatedZ = ((rotation % 180f) + 180f) % 180f != 0f
+        val rawRatioZ = displayCanvasWidth.toFloat() / displayCanvasHeight.toFloat()
+        val targetRatio = if (rotatedZ) 1f / rawRatioZ else rawRatioZ
         val maxWinW: Float
         val maxWinH: Float
         if (srcW / srcH > targetRatio) {
@@ -582,40 +1108,68 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         offsetX = offsetX.coerceIn(-limX, limX)
         offsetY = offsetY.coerceIn(-limY, limY)
         onImageParamsChanged()
+        return true
     }
 
     /** 放大（复刻旧版 ZOOM_STEP = +0.3）。 */
     fun zoomInStep() {
         requireImage() ?: return
         scale = (scale + ZOOM_STEP).coerceAtMost(MAX_SAMPLE_SCALE)
-        onImageParamsChanged()
+        onImageParamsChanged(realtime = true)
     }
 
     /** 缩小（复刻旧版：最小 0.1，低于时提示「已缩至最小」）。 */
     fun zoomOutStep() {
         requireImage() ?: return
-        if (scale - ZOOM_STEP < MIN_SAMPLE_SCALE) {
+        // [修「还能缩小却说已最小」] 原来用 `scale - ZOOM_STEP < MIN` 判断，
+        // 但浮点步进会累积误差（例如剩 1.0000001 时判定为已到最小，
+        // 实际还能缩小一点点）。改成：只要当前已接近下限就提示，
+        // 否则直接减，并允许减到下限以下时停在下限。
+        val next = scale - ZOOM_STEP
+        if (scale <= MIN_SAMPLE_SCALE + 1e-4f) {
             Toast.makeText(
                 getApplication(),
                 getApplication<Application>().getString(R.string.toast_min_scale),
                 Toast.LENGTH_SHORT,
             ).show()
+            // 顺手把浮点误差纠正回精确下限，避免后续判断继续卡住
+            if (scale != MIN_SAMPLE_SCALE) {
+                scale = MIN_SAMPLE_SCALE
+                onImageParamsChanged(realtime = true)
+            }
             return
         }
-        scale = (scale - ZOOM_STEP).coerceAtLeast(MIN_SAMPLE_SCALE)
-        onImageParamsChanged()
+        scale = next.coerceAtLeast(MIN_SAMPLE_SCALE)
+        onImageParamsChanged(realtime = true)
     }
 
     /** 旋转（复刻旧版 ROTATE_STEP = 90°）。仅在画布为正方形时可用（非正方形旋转会变形）。 */
     fun rotateStep(deg: Float): Boolean {
         requireImage() ?: return false
-        // 仅正方形画布允许旋转：非正方形旋转会导致像素画被裁切/变形
-        if (canvasWidth != canvasHeight) return false
+        // [第10项] 开放非正方形画布旋转。
+        // 原来的限制（canvasWidth != canvasHeight 就 return false）是基于旧版实现的担忧，
+        // 但 Pixelator.pixelate 的逆变换本身支持任意角度（cosT/sinT 全量参与），
+        // 旋转 90°/270° 时只有「采样窗口宽高比要取倒数」这一个前提，
+        // 而 isOutOfBounds / dragAdjustBy / dragAdjustZoom 里都已经做了 rotated 判断。
+        // 所以这里放开即可，不再限制正方形。
         rotation = ((rotation + deg) % 360f + 360f) % 360f
-        // 关键：旋转是 90° 整数步进，重采样前先把「预览基准角」同步到新角度，
-        // 否则显示层会算出 dispRot = 旧预览角 - 新角度（如 -90°），出现「先反向快速转一次再转回来」。
-        previewRotation = rotation
-        onImageParamsChanged()
+        // 旋转后有效画布宽高互换，编码线长随之变化，起止格夹回合法范围
+        val lineLength = (if (sampleAxis == PaletteCodec.SampleAxis.COLUMN) {
+            displayCanvasHeight
+        } else {
+            displayCanvasWidth
+        }).coerceAtLeast(1)
+        if (columnStartCell > lineLength || columnEndCell > lineLength) {
+            val s = columnStartCell.coerceIn(1, lineLength)
+            val e = columnEndCell.coerceIn(s, lineLength)
+            updateColumnRange(s, e)
+        }
+        // [修旋转要按别的键才生效]
+        // 旧代码：先把 previewRotation 同步到新角度 → dispRot 变 0 → 画面立刻“无变化”，
+        // 然后 onImageParamsChanged() 走 140ms 防抖，期间任何其他操作都会把它 cancel 掉。
+        // 现在：走 fast 实时通道，computePreviewFastSync 内部会把 previewRotation 同步，
+        // 并立即 bump 帧号重绘。
+        onImageParamsChanged(realtime = true)
         return true
     }
 
@@ -629,7 +1183,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun isOutOfBounds(offsetX: Float, offsetY: Float, src: Bitmap): Boolean {
         val srcW = src.width.toFloat()
         val srcH = src.height.toFloat()
-        val targetRatio = canvasWidth.toFloat() / canvasHeight.toFloat()
+        // 采样窗口在源图坐标系里的宽高比：旋转 90°/270° 时与展示尺寸互为倒数
+        // （displayCanvas 已随旋转互换，窗口比例要再取倒数回到基准比例）。
+        val displayRatio = displayCanvasWidth.toFloat() / displayCanvasHeight.toFloat()
+        val targetRatio = if (GeneratedCanvas.isQuarterTurn(rotation)) {
+            1f / displayRatio
+        } else {
+            displayRatio
+        }
         val maxWinW: Float
         val maxWinH: Float
         if (srcW / srcH > targetRatio) {
@@ -698,12 +1259,51 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         onImageParamsChanged()
     }
 
-    private fun onImageParamsChanged() {
+    private fun onImageParamsChanged(realtime: Boolean = false) {
+        // [修旋转后色板/编码/画布不变] 变换参数（缩放/平移/旋转/算法）
+        // 一变，完整网格就过期了，必须标脏。旧版这里只刷新预览就 return，
+        // gridDirty 一直是 false，ensurePixelGrid 直接返回旧网格，
+        // 于是旋转（及平移/缩放/换算法）后色板、编码、编辑器全是旧内容。
+        if (isPixelated) {
+            gridDirty = true
+            pixelGrid = null
+        }
         if (isPixelated && croppedBitmap != null) {
+            if (realtime) {
+                // 统一走 fast 同步通道（低分辨率实算），画面内容始终正确
+                if (computePreviewFastSync()) bumpPreviewFrame()
+                scheduleQualityUpgrade()
+                return
+            }
             refreshPreviewDebounced()
+        } else if (croppedBitmap != null) {
+            // [修选图后控制键无效] 未像素化时（刚选完图还没点「生成」），
+            // 画面靠 ImageDisplayBox 的 croppedAndroid 分支 + viewModel 的
+            // scale/offset/rotation 重组绘制。这些值变了 Compose 会重组，
+            // 但为了确保立即刷新，这里也 bump 一次帧号。
+            bumpPreviewFrame()
+            return
         }
         gridDirty = true
         pixelGrid = null
+    }
+
+    /**
+     * 快速预览后的画质升级：参数停顿 350ms 后算 1024 全质量。
+     *
+     * [修「拖拽后变糊」] 旧逻辑拖动中直接 return 且手势没有结束回调，
+     * 画面会永久停在 256 fast 图上。现在改成防抖：拖动中每个事件都会
+     * 取消并重排计时器，所以连续拖动时不会真的跑全质量（不抢 CPU），
+     * 一停手 350ms 就自动升级回全质量。computePreview 内部还会丢弃
+     * fast 缓存；参数没变时它只清 fast 图、回退已有全质量图，不重算。
+     */
+    private fun scheduleQualityUpgrade() {
+        previewJob?.cancel()
+        previewJob = viewModelScope.launch {
+            delay(350)
+            dragInProgress = false
+            computePreview()
+        }
     }
 
     // ---------- 生成 ----------
@@ -732,10 +1332,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             offsetY = 0f
             rotation = 0f
         }
+        generatedCanvasWidth = canvasWidth
+        generatedCanvasHeight = canvasHeight
         isPixelated = true
         refreshPreviewDebounced()
         gridDirty = true
         pixelGrid = null
+        // [修「自动保存历史不生效」] 之前 generate() 只把 gridDirty 置脏，
+        // 真正的网格要等到用户切到「色板」或「编码」页才会算出来；
+        // 如果不开这两个页面，pixelGrid 一直是 null，自动保存就直接返回了。
+        // 这里主动算一次网格（算完内部会调用 autoSaveIfNeeded）。
+        if (autoSaveHistory) {
+            ensurePixelGrid()
+        }
     }
 
     /** 一次性提示标志：生成时因比例不符需要重新框选。 */
@@ -757,7 +1366,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun computePreview() {
         val src = croppedBitmap ?: return
         // 已是当前状态（来源/尺寸/参数/算法全部一致）→ 无需重算
-        if (previewMatchesCurrent()) return
+        if (previewMatchesCurrent()) {
+            // [v14] 但如果此刻正在显示 fast 快速预览（256px），
+            // 参数刚好又回到上次全质量预览的值，就会一直停在低画质上。
+            // 这里把 fast 缓存丢掉，回退到已有的 1024 全质量图。
+            if (reusableFastPreview != null) {
+                invalidateFastPreview()
+                bumpPreviewFrame()
+            }
+            return
+        }
         val srcPixels = getSourcePixels(src) ?: return
         // 快照本次采样参数（保证「预览参数」与预览 Bitmap 内容严格一致）
         val s = scale
@@ -765,9 +1383,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val oy = offsetY
         val rot = rotation
         val algo = algorithm
-        val (pw, ph) = Pixelator.previewSize(canvasWidth, canvasHeight, PREVIEW_MAX_EDGE)
+        val (pw, ph) = Pixelator.previewSize(displayCanvasWidth, displayCanvasHeight, PREVIEW_MAX_EDGE)
+        // [严重 bug 修复] 色板上限必须在预览阶段就应用。
+        // 原来 computePreview 完全不看 paletteMaxColors，而 ensurePixelGrid 的
+        // 「快速路径」又直接把这个未处理的 previewPixels 当成网格，
+        // 导致色板上限对色板 / 编码 / 保存基本不生效。
+        val capSnapshot = paletteMaxColors
         val px = withContext(Dispatchers.Default) {
-            Pixelator.pixelate(
+            val raw = Pixelator.pixelate(
                 src = srcPixels,
                 srcW = src.width,
                 srcH = src.height,
@@ -781,6 +1404,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 customKernel = customKernel,
                 customSamples = customSamples,
             )
+            if (capSnapshot >= 1) {
+                val mapping = ColorQuantizer.buildMapping(raw, capSnapshot)
+                if (mapping.isNotEmpty()) ColorQuantizer.applyMapping(raw, mapping)
+            }
+            raw
         }
         pixelPreview?.recycle()
         pixelPreview = BitmapLoader.toBitmap(px, pw, ph)
@@ -794,13 +1422,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         previewAlgo = algo
         previewCustomKernel = customKernel
         previewCustomSamples = customSamples
+        previewColorCap = capSnapshot
+        previewCanvasWidth = displayCanvasWidth
+        previewCanvasHeight = displayCanvasHeight
         scheduleCounts(px)
         // 记录预览参数：显示层据此计算「当前参数 vs 预览参数」的实时变换差
         previewScale = s
         previewOffsetX = ox
         previewOffsetY = oy
         previewRotation = rot
+        // [v14 根因修复] 全质量预览（1024）已重新生成，必须丢弃 fast 缓存（256），
+        // 否则绘制时 fast 优先级更高，画面上会一直停留在旧的快速预览上，
+        // 表现为「点了生成还是老画面」。
+        invalidateFastPreview()
+        bumpPreviewFrame()
     }
+
+    /** 丢弃快速预览缓存（下一次绘制回退到全质量 previewAndroid）。 */
+    private fun invalidateFastPreview() {
+        val bmp = reusableFastPreview
+        reusableFastPreview = null
+        fastPreviewSignature = null
+        // 不能立即 recycle：Canvas 可能正持有它绘制，延迟回收避免黑屏/崩溃
+        if (bmp != null && !bmp.isRecycled) {
+            mainHandler.post { if (!bmp.isRecycled) bmp.recycle() }
+        }
+    }
+
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     /**
      * 自定义算法实时预览：用小尺寸渲染当前图片（供算法设置弹窗使用）。
@@ -809,10 +1458,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun renderCustomPreview(kernel: PixelAlgorithm, samples: Int, maxEdge: Int = 96): Bitmap? {
         val src = croppedBitmap ?: return null
         val srcPixels = getSourcePixels(src) ?: return null
-        val maxDim = maxOf(canvasWidth, canvasHeight)
+        val maxDim = maxOf(displayCanvasWidth, displayCanvasHeight)
         val s = (maxEdge.toFloat() / maxDim).coerceAtMost(1f)
-        val outW = maxOf(1, (canvasWidth * s).toInt())
-        val outH = maxOf(1, (canvasHeight * s).toInt())
+        val outW = maxOf(1, (displayCanvasWidth * s).toInt())
+        val outH = maxOf(1, (displayCanvasHeight * s).toInt())
         val px = Pixelator.pixelate(
             src = srcPixels,
             srcW = src.width,
@@ -865,6 +1514,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 gridDirty = false
                 computingGrid = false
                 onReady?.invoke()
+                autoSaveIfNeeded()   // [修] 快速路径也要触发自动保存
                 return@launch
             }
             // 快速路径 2：等待进行中的预览计算完成，直接复用其结果
@@ -874,6 +1524,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 gridDirty = false
                 computingGrid = false
                 onReady?.invoke()
+                autoSaveIfNeeded()   // [修] 快速路径也要触发自动保存
                 return@launch
             }
             // 主动刷新一次预览（同一套计算顺带填充缓存），再构建网格
@@ -883,6 +1534,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 gridDirty = false
                 computingGrid = false
                 onReady?.invoke()
+                autoSaveIfNeeded()   // [修] 快速路径也要触发自动保存
                 return@launch
             }
             val srcPixels = getSourcePixels(src)
@@ -890,10 +1542,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 computingGrid = false
                 return@launch
             }
-            val w = canvasWidth
-            val h = canvasHeight
+            val w = displayCanvasWidth
+            val h = displayCanvasHeight
             val pixels = withContext(Dispatchers.Default) {
-                Pixelator.pixelate(
+                val raw = Pixelator.pixelate(
                     src = srcPixels,
                     srcW = src.width,
                     srcH = src.height,
@@ -907,12 +1559,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     customKernel = customKernel,
                     customSamples = customSamples,
                 )
+                // [第 6 项] 色板颜色数上限：超出时合并相近颜色
+                val cap = paletteMaxColors
+                if (cap >= 1) {
+                    val mapping = ColorQuantizer.buildMapping(raw, cap)
+                    if (mapping.isNotEmpty()) ColorQuantizer.applyMapping(raw, mapping)
+                }
+                previewColorCap = cap
+                raw
             }
             pixelGrid = PixelGrid(w, h, pixels, null)
             gridDirty = false
             computingGrid = false
             onReady?.invoke()
             scheduleCounts(pixels)
+            // [功能] 开启了「自动保存历史」时，每次生成后静默写入历史
+            autoSaveIfNeeded()
         }
     }
 
@@ -936,6 +1598,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             height = grid.height,
                             fileName = "PixelColorPicker_${grid.width}x${grid.height}_${System.currentTimeMillis()}.png",
                             scale = scale,
+                            // 开着网格显示时，导出图片带网格线（用户要求）
+                            withGrid = gridEnabled,
                         )
                     }
                     Toast.makeText(
@@ -1002,8 +1666,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var editorTool by mutableStateOf(EditorTool.Pencil)
         private set
 
+    /**
+     * 编辑器是否全屏。放在 ViewModel 而不是 EditorScreen 的 remember 里：
+     * 全屏下打开取色器会切到 Picker 子页、EditorScreen 被销毁，
+     * 本地状态会丢，回来就退回非全屏；放这里才能原样恢复全屏。
+     */
+    var editorFullscreen by mutableStateOf(false)
+        private set
+
+    fun updateEditorFullscreen(fullscreen: Boolean) {
+        editorFullscreen = fullscreen
+    }
+
+    /**
+     * 全屏画布视图状态（缩放/平移）：存 ViewModel 跨切页保留，
+     * 打开取色器回来、进出全屏都不跳回整张画布中心。
+     * 按画布 instanceId 自动重置（见 PixelCanvasViewState.resetFor）。
+     */
+    val editorFullscreenViewState = PixelCanvasViewState()
+
     /** 打开画布编辑：已有像素画则编辑它，否则新建空白画布。 */
     fun openEditor() {
+        // 每次新进入编辑器都从非全屏开始（保持原样貌）
+        editorFullscreen = false
         com.pixelcolorpicker.util.DebugLog.log(
             "openEditor: start gridDirty=$gridDirty pixelGrid=${pixelGrid != null} " +
                 "isPixelated=$isPixelated cropped=${croppedBitmap != null} " +
@@ -1012,17 +1697,71 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         subScreen = SubScreen.Editor
         editorSelected = -1
         editorLoaded = false
+        // [修「极端比例生成后进编辑器空白」] 已有干净的生成网格时先同步
+        // 载入，编辑器第一帧就显示生成内容；旧流程只靠异步计算，期间
+        // 显示的是上一张画布，计算一旦返回 null 还会被同尺寸的透明
+        // 空白画布覆盖（1×999 时看起来就是整块空白、内容没了）。
+        val seeded = pixelGrid?.takeIf {
+            !gridDirty && isPixelated &&
+                it.width == displayCanvasWidth && it.height == displayCanvasHeight
+        }
+        if (seeded != null) {
+            editorArt = PixelArt.from(seeded.width, seeded.height, seeded.pixels)
+        }
         viewModelScope.launch {
-            // 直接同步计算网格（不用异步任务，彻底避免竞态/取消导致 gridDirty 卡住）
-            val grid = computePixelGridNow()
+            // [修闪退] 999×999 时一份 IntArray 就是 4MB，PixelArt 还要再存一份，
+            // 加上撤销栈与网格缓存，很容易在低内存时直接 OOM 闪退。
+            // 这里把整段构建包在 try/catch 里，失败时退回空白画布而不是崩溃。
+            val grid = try {
+                computePixelGridNow()
+            } catch (t: Throwable) {
+                com.pixelcolorpicker.util.DebugLog.log("openEditor: compute failed: $t")
+                null
+            }
             com.pixelcolorpicker.util.DebugLog.log(
                 "openEditor: computed grid=${grid != null} subScreen=$subScreen",
             )
             if (subScreen != SubScreen.Editor) return@launch // 用户已退出
-            if (grid != null) {
-                editorArt = PixelArt.from(grid.width, grid.height, grid.pixels)
-            } else {
-                editorArt = PixelArt.empty(canvasWidth, canvasHeight)
+            // 同步种子与异步结果一致时保留种子实例，避免换实例导致
+            // 画布视图（缩放/滚动）被重置、画面闪一下。
+            if (seeded != null && grid != null &&
+                grid.width == seeded.width && grid.height == seeded.height &&
+                grid.pixels.contentEquals(seeded.pixels)
+            ) {
+                editorLoaded = true
+                editorSelected = -1
+                return@launch
+            }
+            editorArt = try {
+                when {
+                    grid != null -> {
+                        // 直接把网格像素交给 PixelArt，避免再多一份副本
+                        PixelArt.from(grid.width, grid.height, grid.pixels)
+                    }
+                    // 已生成但网格算不出来：保留已载入的种子内容，
+                    // 绝不用透明空白覆盖生成结果；没种子才退回空白并提示。
+                    seeded != null -> editorArt
+                    else -> {
+                        if (isPixelated) {
+                            Toast.makeText(
+                                getApplication(),
+                                getApplication<Application>()
+                                    .getString(R.string.editor_load_failed),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        PixelArt.empty(displayCanvasWidth, displayCanvasHeight)
+                    }
+                }
+            } catch (t: Throwable) {
+                com.pixelcolorpicker.util.DebugLog.log("openEditor: PixelArt failed: $t")
+                Toast.makeText(
+                    getApplication(),
+                    getApplication<Application>().getString(R.string.editor_load_failed),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                subScreen = SubScreen.None
+                return@launch
             }
             editorLoaded = true
             editorSelected = -1
@@ -1044,7 +1783,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (previewCustomKernel != customKernel || previewCustomSamples != customSamples) return false
         val p = previewParams ?: return false
         if (p[0] != scale || p[1] != offsetX || p[2] != offsetY || p[3] != rotation) return false
-        val (pw, ph) = Pixelator.previewSize(canvasWidth, canvasHeight, PREVIEW_MAX_EDGE)
+        // [严重 bug 修复] 色板上限变了，旧预览不能算「匹配」
+        if (previewColorCap != paletteMaxColors) return false
+        val (pw, ph) = Pixelator.previewSize(displayCanvasWidth, displayCanvasHeight, PREVIEW_MAX_EDGE)
         if (previewPixelsW != pw || previewPixelsH != ph) return false
         return true
     }
@@ -1070,13 +1811,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val px = previewPixels ?: return null
         val src = croppedBitmap ?: return null
         if (previewPixelsSrc !== src) return null
-        val w = canvasWidth
-        val h = canvasHeight
+        val w = displayCanvasWidth
+        val h = displayCanvasHeight
         if (previewPixelsW != w || previewPixelsH != h) return null
         val p = previewParams ?: return null
         if (p[0] != scale || p[1] != offsetX || p[2] != offsetY || p[3] != rotation) return null
         if (previewAlgo != algorithm) return null
         if (previewCustomKernel != customKernel || previewCustomSamples != customSamples) return null
+        // [严重 bug 修复] 色板上限变了必须重算，否则会继续用旧配色
+        if (previewColorCap != paletteMaxColors) return null
         return PixelGrid(w, h, px, previewCounts)
     }
 
@@ -1112,15 +1855,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         // 兜底：预览计算未产出（图源异常等）时独立计算
         val srcPixels = getSourcePixels(src) ?: return null
-        val w = canvasWidth
-        val h = canvasHeight
+        val w = displayCanvasWidth
+        val h = displayCanvasHeight
         val s = scale
         val ox = offsetX
         val oy = offsetY
         val rot = rotation
         val algo = algorithm
+        val capSnapshot = paletteMaxColors
         val px = withContext(Dispatchers.Default) {
-            Pixelator.pixelate(
+            val raw = Pixelator.pixelate(
                 src = srcPixels,
                 srcW = src.width,
                 srcH = src.height,
@@ -1134,6 +1878,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 customKernel = customKernel,
                 customSamples = customSamples,
             )
+            // 与 ensurePixelGrid 一致应用色板上限，避免编辑器内容与色板不一致
+            if (capSnapshot >= 1) {
+                val mapping = ColorQuantizer.buildMapping(raw, capSnapshot)
+                if (mapping.isNotEmpty()) ColorQuantizer.applyMapping(raw, mapping)
+            }
+            raw
         }
         val grid = PixelGrid(w, h, px, null)
         pixelGrid = grid
@@ -1164,6 +1914,186 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         applyEditorArtToHome()
     }
 
+    /**
+     * [第1项] 清空图片：把展示框恢复成空白画布。
+     *
+     * 会释放当前源图 / 裁剪图 / 预览，清掉像素网格与生成状态，
+     * 但保留画布尺寸、编码设置等偏好，回到「刚开 App 还没选图」的状态。
+     */
+    fun clearImage() {
+        // 先取消后台任务，避免异步结果把刚清掉的状态又写回来
+        previewJob?.cancel()
+        gridJob?.cancel()
+        previewJob = null
+        gridJob = null
+        qualityUpgradeJobCleanup()
+
+        sourceBitmap?.recycle()
+        sourceBitmap = null
+        croppedBitmap?.recycle()
+        croppedBitmap = null
+        pixelPreview?.recycle()
+        pixelPreview = null
+        reusableFastPreviewLet { it.recycle() }
+
+        srcPixelsCache = null
+        srcPixelsCacheFor = null
+        previewPixels = null
+        previewPixelsSrc = null
+        previewParams = null
+        previewCounts = null
+        pixelGrid = null
+        gridDirty = true
+        isPixelated = false
+        generatedCanvasWidth = 0
+        generatedCanvasHeight = 0
+        computingGrid = false
+
+        // 采样参数归零
+        scale = 1f
+        offsetX = 0f
+        offsetY = 0f
+        rotation = 0f
+        previewScale = 1f
+        previewOffsetX = 0f
+        previewOffsetY = 0f
+        previewRotation = 0f
+        dragAdjustEnabled = false
+        bumpPreviewFrame()
+    }
+
+    /** 内部小工具：安全清空 fast 预览缓存。 */
+    private fun reusableFastPreviewLet(block: (Bitmap) -> Unit) {
+        val bmp = reusableFastPreview ?: return
+        reusableFastPreview = null
+        if (!bmp.isRecycled) {
+            runCatching { block(bmp) }
+        }
+    }
+
+    /** 取消画质升级任务（若有独立 Job 时清理；当前复用 previewJob，这里做兜底）。 */
+    private fun qualityUpgradeJobCleanup() {
+        // scheduleQualityUpgrade 复用 previewJob，上面已 cancel，这里无需额外处理
+    }
+
+    /**
+     * [第4项] 从历史记录导入到首页：把像素画当作「当前生成结果」灌进主流程，
+     * 使首页展示框、色板、编码、保存等所有功能都能直接使用。
+     *
+     * [二次确认] 调用前应先经用户确认；确认后调用本方法。
+     */
+    fun importHistoryToHome(entry: HistoryEntry) {
+        viewModelScope.launch {
+            val px = withContext(Dispatchers.IO) {
+                try {
+                    val bmp = android.graphics.BitmapFactory.decodeFile(entry.file.absolutePath)
+                    val arr = IntArray(bmp.width * bmp.height)
+                    bmp.getPixels(arr, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                    bmp.recycle()
+                    arr
+                } catch (t: Throwable) {
+                    null
+                }
+            } ?: return@launch
+
+            // 取消进行中的任务，避免旧结果覆盖
+            previewJob?.cancel()
+            gridJob?.cancel()
+
+            // 画布尺寸与历史记录对齐
+            canvasWidth = entry.width
+            canvasHeight = entry.height
+            prefs.edit().putInt("canvas_width", canvasWidth).apply()
+            prefs.edit().putInt("canvas_height", canvasHeight).apply()
+
+            // 用像素画本身当源图与预览（1:1，颜色零变化）
+            val bmp = try {
+                android.graphics.Bitmap.createBitmap(
+                    entry.width, entry.height, android.graphics.Bitmap.Config.ARGB_8888,
+                ).apply {
+                    setPixels(px, 0, entry.width, 0, 0, entry.width, entry.height)
+                }
+            } catch (t: Throwable) {
+                return@launch
+            }
+
+            sourceBitmap?.recycle()
+            sourceBitmap = try {
+                bmp.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+            } catch (t: Throwable) {
+                null
+            }
+            croppedBitmap?.recycle()
+            croppedBitmap = bmp
+            srcPixelsCache = null
+            srcPixelsCacheFor = null
+
+            scale = 1f
+            offsetX = 0f
+            offsetY = 0f
+            rotation = 0f
+            generatedCanvasWidth = entry.width
+            generatedCanvasHeight = entry.height
+            isPixelated = true
+            computingGrid = false
+
+            pixelPreview?.recycle()
+            pixelPreview = try {
+                bmp.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+            } catch (t: Throwable) {
+                null
+            }
+            previewScale = 1f
+            previewOffsetX = 0f
+            previewOffsetY = 0f
+            previewRotation = 0f
+
+            // 完整网格直接采用这些像素，色板 / 编码立即可用
+            pixelGrid = PixelGrid(entry.width, entry.height, px, null)
+            gridDirty = false
+            previewPixels = px
+            previewPixelsW = entry.width
+            previewPixelsH = entry.height
+            previewPixelsSrc = croppedBitmap
+            previewParams = floatArrayOf(1f, 0f, 0f, 0f)
+            previewCanvasWidth = canvasWidth
+            previewCanvasHeight = canvasHeight
+            invalidateFastPreview()
+            previewAlgo = algorithm
+            previewCounts = null
+            scheduleCounts(px)
+            bumpPreviewFrame()
+
+            // 导入后回到首页
+            subScreen = SubScreen.None
+            tab = Tab.Home
+        }
+    }
+
+    /**
+     * [第3项] 保存当前像素画到历史记录。
+     *
+     * 与「保存到相册」不同：这里只写进 App 自己的历史目录，
+     * 之后可以从「历史记录」把它导入回首页继续编辑。
+     */
+    fun saveCurrentToHistory() {
+        val ctx = getApplication<Application>()
+        ensurePixelGrid {
+            val grid = pixelGrid
+            if (grid == null) {
+                Toast.makeText(ctx, ctx.getString(R.string.save_need_generate), Toast.LENGTH_SHORT).show()
+            } else {
+                val file = persistHistory(grid.pixels, grid.width, grid.height)
+                if (file != null) {
+                    refreshHistory()
+                    Toast.makeText(ctx, ctx.getString(R.string.save_to_history_done), Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(ctx, ctx.getString(R.string.save_failed), Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     /** 把编辑器画布同步到首页展示（内部共用）。 */
     private fun applyEditorArtToHome() {
         val art = editorArt
@@ -1189,6 +2119,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         offsetX = 0f
         offsetY = 0f
         rotation = 0f
+        generatedCanvasWidth = art.width
+        generatedCanvasHeight = art.height
         isPixelated = true
         // 预览：直接用画布位图副本（保持锐利、颜色不变）
         pixelPreview?.recycle()
@@ -1210,6 +2142,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         previewPixelsH = art.height
         previewPixelsSrc = bmp
         previewParams = floatArrayOf(1f, 0f, 0f, 0f)
+        previewCanvasWidth = art.width
+        previewCanvasHeight = art.height
+        invalidateFastPreview()
         previewAlgo = algorithm
         previewCounts = null
         scheduleCounts(pixels)
@@ -1226,10 +2161,104 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (saved.isNotEmpty()) {
             saved.split(",").forEach { s -> s.trim().toIntOrNull()?.let { customPalette.add(it) } }
         }
+        // 恢复编码列模式与起止格
+        prefs.getString("column_mode", null)?.let { name ->
+            runCatching { PaletteCodec.ColumnMode.valueOf(name) }
+                .getOrNull()?.let { columnMode = it }
+        }
+        val defEnd = if (columnMode == PaletteCodec.ColumnMode.SPECIAL_16) 16 else 18
+        columnStartCell = prefs.getInt("column_start", 1).coerceAtLeast(1)
+        columnEndCell = prefs.getInt("column_end", defEnd).coerceAtLeast(columnStartCell)
+        // [修 bug] desiredSpan 也必须持久化，否则重启后丢掉用户设的跨度，
+        // 自动跳转就会一直用默认 18（表现为「我设了 1~9，跳一下就变 18 色」）。
+        desiredSpan = prefs.getInt(
+            "column_span",
+            (columnEndCell - columnStartCell + 1),
+        ).coerceIn(1, 18)
+        // 恢复色板颜色上限
+        paletteMaxColors = prefs.getInt("palette_max_colors", 0).coerceIn(0, 99999)
     }
 
     private fun saveEditorPalette() {
         prefs.edit().putString("editor_palette", customPalette.joinToString(",")).apply()
+    }
+
+    // ---------- 全屏色板三组颜色格（每组 2 列 × 12 行 = 24 格） ----------
+    //
+    // 与非全屏自定义色板的关系：第 1 组与 customPalette 同步
+    // （非全屏色板行看到的就是第 1 组的非空格子），两边改动互相同步，
+    // 旧颜色不会丢。第 2 组首次迁移时填预设色，第 3 组留空。
+
+    /** 三组颜色格（null = 空格）。 */
+    val paletteGroups: List<androidx.compose.runtime.snapshots.SnapshotStateList<Int?>> =
+        run {
+            val decoded = PaletteGroups.decode(prefs.getString("editor_palette_groups_v1", null))
+            val seeded = decoded ?: PaletteGroups.seed(customPalette.toList(), PRESET_PALETTE)
+            if (decoded == null) {
+                // 首次迁移：立刻落盘，之后以三组数据为准（清空预设组也不会被重新填回）
+                prefs.edit()
+                    .putString("editor_palette_groups_v1", PaletteGroups.encode(seeded))
+                    .apply()
+            }
+            seeded.map { group ->
+                androidx.compose.runtime.mutableStateListOf<Int?>().apply { addAll(group) }
+            }
+        }
+
+    /** 当前选中的色板组（0~2，持久化）。 */
+    var paletteGroupIndex by mutableIntStateOf(
+        prefs.getInt("editor_palette_group", 0).coerceIn(0, PaletteGroups.GROUP_COUNT - 1),
+    )
+        private set
+
+    fun selectPaletteGroup(index: Int) {
+        paletteGroupIndex = index.coerceIn(0, PaletteGroups.GROUP_COUNT - 1)
+        prefs.edit().putInt("editor_palette_group", paletteGroupIndex).apply()
+    }
+
+    private fun savePaletteGroups() {
+        prefs.edit()
+            .putString(
+                "editor_palette_groups_v1",
+                PaletteGroups.encode(paletteGroups.map { it.toList() }),
+            )
+            .apply()
+    }
+
+    /** 第 1 组 → 非全屏自定义色板（取非空格子，顺序即格子顺序）。 */
+    private fun syncCustomPaletteFromGroup1() {
+        val colors = paletteGroups[0].filterNotNull()
+        customPalette.clear()
+        customPalette.addAll(colors)
+        saveEditorPalette()
+    }
+
+    /** 非全屏自定义色板 → 第 1 组（空格补齐到 24 格）。 */
+    private fun syncGroup1FromCustomPalette() {
+        val group = paletteGroups[0]
+        for (i in group.indices) {
+            group[i] = customPalette.getOrNull(i)
+        }
+        savePaletteGroups()
+    }
+
+    /** 把颜色存入指定组/格（覆盖原有），并设为当前色。 */
+    fun setPaletteSlot(group: Int, slot: Int, color: Int) {
+        val g = paletteGroups.getOrNull(group) ?: return
+        if (slot !in g.indices) return
+        g[slot] = color
+        savePaletteGroups()
+        if (group == 0) syncCustomPaletteFromGroup1()
+        editorColor = color
+    }
+
+    /** 清空指定组/格。 */
+    fun clearPaletteSlot(group: Int, slot: Int) {
+        val g = paletteGroups.getOrNull(group) ?: return
+        if (slot !in g.indices || g[slot] == null) return
+        g[slot] = null
+        savePaletteGroups()
+        if (group == 0) syncCustomPaletteFromGroup1()
     }
 
     /** 把当前颜色加入色板（已存在则移到最前；最多 24 个）。 */
@@ -1239,12 +2268,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         customPalette.add(0, c)
         while (customPalette.size > 24) customPalette.removeAt(customPalette.size - 1)
         saveEditorPalette()
+        syncGroup1FromCustomPalette()
     }
 
     /** 从色板移除颜色。 */
     fun removeEditorPaletteColor(c: Int) {
         customPalette.remove(c)
         saveEditorPalette()
+        syncGroup1FromCustomPalette()
     }
 
     // ---------- 保存历史（磁盘持久化） ----------
@@ -1255,8 +2286,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 打开保存历史界面。 */
     fun openHistory() {
         refreshHistory()
+        // 记录来源，返回时回到原处（首页 / 编辑器）
+        historyReturnTo = if (subScreen == SubScreen.Editor) SubScreen.Editor else SubScreen.None
         subScreen = SubScreen.History
     }
+
+    /** 打开历史记录前所在的位置（决定返回时去哪）。 */
+    private var historyReturnTo: SubScreen = SubScreen.None
 
     /** 刷新历史列表（扫描磁盘目录）。 */
     fun refreshHistory() {
@@ -1271,7 +2307,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 删除一条历史记录。 */
     fun deleteHistoryEntry(entry: HistoryEntry) {
-        entry.file.delete()
+        deleteHistoryEntries(listOf(entry))
+    }
+
+    /** 批量删除历史记录（多选删除）：删文件后只刷新一次列表。 */
+    fun deleteHistoryEntries(entries: Collection<HistoryEntry>) {
+        if (entries.isEmpty()) return
+        val deletedPaths = entries.mapTo(HashSet()) { it.file.absolutePath }
+        entries.forEach { it.file.delete() }
+        // 正在看详情的那条被删掉时关掉详情，避免对着已删文件操作
+        if (historyDetail?.file?.absolutePath in deletedPaths) {
+            historyDetail = null
+            historyDetailPixels = null
+            historyDetailLoading = false
+        }
         refreshHistory()
     }
 
@@ -1297,6 +2346,416 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             subScreen = SubScreen.Editor
         }
     }
+
+    // ==================== [第4项] 历史记录详情（像素图 + 颜色编码） ====================
+
+    /** 当前正在查看详情的条目。 */
+    var historyDetail by mutableStateOf<HistoryEntry?>(null)
+        private set
+
+    /** 详情对应的像素数据（null 表示还在加载）。 */
+    var historyDetailPixels by mutableStateOf<IntArray?>(null)
+        private set
+
+    var historyDetailLoading by mutableStateOf(false)
+        private set
+
+    /** 详情里的编码方向（独立于主页设置，默认跟随当前设置）。 */
+    var historyDetailAxis by mutableStateOf(PaletteCodec.SampleAxis.COLUMN)
+        private set
+
+    fun openHistoryDetail(entry: HistoryEntry) {
+        historyDetail = entry
+        historyDetailPixels = null
+        historyDetailLoading = true
+        historyDetailAxis = sampleAxis
+        viewModelScope.launch {
+            val px = withContext(Dispatchers.IO) {
+                try {
+                    val bmp = android.graphics.BitmapFactory.decodeFile(entry.file.absolutePath)
+                    val arr = IntArray(bmp.width * bmp.height)
+                    bmp.getPixels(arr, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                    bmp.recycle()
+                    arr
+                } catch (t: Throwable) {
+                    null
+                }
+            }
+            // 防止用户快速切换条目时旧结果覆盖新条目
+            if (historyDetail === entry) {
+                historyDetailPixels = px
+                historyDetailLoading = false
+            }
+        }
+    }
+
+    fun closeHistoryDetail() {
+        historyDetail = null
+        historyDetailPixels = null
+        historyDetailLoading = false
+    }
+
+    fun updateHistoryDetailAxis(axis: PaletteCodec.SampleAxis) {
+        historyDetailAxis = axis
+    }
+
+    /** 详情页按当前设置编码某一行/列（不受主页区间设置影响，用整条 18 格窗口）。 */
+    fun historyDetailEncode(line: Int): String? {
+        val entry = historyDetail ?: return null
+        val px = historyDetailPixels ?: return null
+        return try {
+            PaletteCodec.encodeLine(
+                pixels = px,
+                width = entry.width,
+                height = entry.height,
+                line = line,
+                mode = columnMode,
+                startCell = columnStartCell,
+                endCell = columnEndCell,
+                axis = historyDetailAxis,
+            )
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /** 详情页某条线的取样颜色（用于小色块预览）。 */
+    fun historyDetailColors(line: Int): IntArray {
+        val entry = historyDetail ?: return IntArray(0)
+        val px = historyDetailPixels ?: return IntArray(0)
+        return try {
+            PaletteCodec.sampleRange(
+                pixels = px,
+                width = entry.width,
+                height = entry.height,
+                line = line,
+                startCell = columnStartCell,
+                endCell = columnEndCell,
+                axis = historyDetailAxis,
+            )
+        } catch (t: Throwable) {
+            IntArray(0)
+        }
+    }
+
+    /** 详情页的条数（按当前方向）。 */
+    fun historyDetailLineCount(): Int {
+        val entry = historyDetail ?: return 0
+        return if (historyDetailAxis == PaletteCodec.SampleAxis.COLUMN) entry.width else entry.height
+    }
+
+    // ==================== [第5项] 普通取色器 ====================
+
+    /**
+     * 取色器独立于主流程：自己持有一张图，不影响 sourceBitmap / croppedBitmap，
+     * 所以随便打开取色不会打乱正在编辑的像素画。
+     */
+    /**
+     * 取色器显示位图：常规图即全分辨率原图，超大图是降采样显示版。
+     * 采样与坐标一律走原图（见 [pickerOriginalWidth] / [pickColorAt]），
+     * 不要拿这张位图的尺寸当原图尺寸。生命周期归 [pickerSource] 管，
+     * 不要直接 recycle 它。
+     */
+    var pickerBitmap by mutableStateOf<Bitmap?>(null)
+        private set
+
+    /** 取色图原图尺寸（EXIF 旋转后）；取色坐标与界面显示的坐标都是原图坐标。 */
+    var pickerOriginalWidth by mutableIntStateOf(0)
+        private set
+    var pickerOriginalHeight by mutableIntStateOf(0)
+        private set
+
+    private var pickerSource: PickerImageSource? = null
+
+    var pickerLoading by mutableStateOf(false)
+        private set
+
+    var pickerOpen by mutableStateOf(false)
+        private set
+
+    /** 当前取中的颜色（ARGB）。 */
+    var pickerColor by mutableStateOf(0)
+        private set
+
+    /** 取中的位置（原图像素坐标，0-based），null 表示还没取。 */
+    var pickerPoint by mutableStateOf<Pair<Int, Int>?>(null)
+        private set
+
+    /** 取色放大镜的放大倍数。 */
+    var pickerMagnifier by mutableStateOf(6)
+        private set
+
+    fun openPicker() {
+        pickerOpen = true
+        // [第4项] 记录从哪进来的：从画布编辑进 → 保存颜色后自动带回编辑器并退出
+        pickerReturnTo = if (subScreen == SubScreen.Editor) SubScreen.Editor else SubScreen.None
+        subScreen = SubScreen.Picker
+    }
+    fun closePicker() {
+        pickerOpen = false
+    }
+    /** [第4项] 取色器的返回目标页（从画布编辑进入时为 Editor）。 */
+    var pickerReturnTo: SubScreen = SubScreen.None
+        private set
+
+    fun updatePickerMagnifier(n: Int) {
+        pickerMagnifier = n.coerceIn(2, 20)
+    }
+
+    /** 载入取色器用的图片（独立于主流程；全分辨率采样，见 BitmapLoader.loadPickerImage）。 */
+    fun loadPickerImage(uri: Uri) {
+        pickerLoading = true
+        viewModelScope.launch {
+            val source = withContext(Dispatchers.IO) {
+                try {
+                    BitmapLoader.loadPickerImage(getApplication(), uri)
+                } catch (t: Throwable) {
+                    null
+                }
+            }
+            val old = pickerSource
+            pickerSource = source
+            pickerBitmap = source?.displayBitmap
+            pickerOriginalWidth = source?.originalWidth ?: 0
+            pickerOriginalHeight = source?.originalHeight ?: 0
+            pickerIsFullResolution = source?.isFullResolution ?: true
+            old?.close()
+            pickerLoading = false
+            pickerPoint = null
+            pickerColor = 0 // 不残留上一张图的颜色数值
+            // 新图回到适配视图，不继承上一张的缩放/平移（否则新图一进来就溢出/错位）
+            resetPickerTransform()
+        }
+    }
+
+    /** 清空取色器图片。 */
+    fun clearPickerImage() {
+        val old = pickerSource
+        pickerSource = null
+        pickerBitmap = null
+        pickerOriginalWidth = 0
+        pickerOriginalHeight = 0
+        pickerIsFullResolution = true
+        pickerPoint = null
+        pickerColor = 0
+        old?.close()
+    }
+
+    /** 显示位图是否即全分辨率原图；false 时放大需叠加原图区域细节层。 */
+    var pickerIsFullResolution by mutableStateOf(true)
+        private set
+
+    /**
+     * 解码原图可见区域的细节位图（超大图放大时叠加显示，防像素化）。
+     * 在 IO 线程调用；返回位图归调用方所有。见 PickerImageSource.decodeDetailRegion。
+     */
+    fun decodePickerDetail(left: Int, top: Int, right: Int, bottom: Int, sample: Int): Bitmap? =
+        pickerSource?.decodeDetailRegion(left, top, right, bottom, sample)
+
+    /** 在原图像素坐标处取色，读到的是原图像素（超大图走区域解码，见 PickerImageSource）。 */
+    fun pickColorAt(x: Int, y: Int) {
+        val source = pickerSource ?: return
+        val c = source.sampleColor(x, y) ?: return
+        pickerColor = c
+        pickerPoint = x to y
+    }
+
+    /** 把取到的颜色送进编辑器当前色（可选动作）。 */
+    fun applyPickerColorToEditor() {
+        if (pickerPoint == null) return
+        editorColor = pickerColor
+    }
+
+    // ---------- 取色器：缩放 / 锁定 / 保存颜色 ----------
+    /**
+     * [修「关闭取色器后调整图片好卡」]
+     * 原来 pickerScale / pickerOffsetX / pickerOffsetY 都是 mutableStateOf：
+     * 拖动时每帧都在 PickerScreen 的组合作用域里被读（toPixel 与 Canvas 都会读），
+     * 于是每一帧偏移变化都会触发整个 PickerScreen 重组（含 LazyRow、按钮、面板），
+     * 拖起来就一顿一顿的。
+     *
+     * 现在改成普通字段 + 一个独立的「帧号」State：
+     *  - 拖动只写普通字段（不触发重组）
+     *  - 写完后 bumpPickerFrame() 让帧号 +1
+     *  - Canvas 在 draw 阶段读帧号 → 只重绘这张位图，不重组 UI
+     * 这与首页展示框的 previewFrame 是同一套做法。
+     */
+    var pickerScale: Float = 1f
+        private set
+    var pickerOffsetX: Float = 0f
+        private set
+    var pickerOffsetY: Float = 0f
+        private set
+    /** 取色器绘制帧号：只有它变化才会触发 Canvas 重绘。 */
+    var pickerFrame by mutableIntStateOf(0)
+        private set
+
+    fun bumpPickerFrame() {
+        pickerFrame++
+    }
+
+    /**
+     * 取色锁定：解锁时手势 = 缩放/平移（纯看图）；
+     * 锁定后手势 = 取色（不再缩放，避免误触）。借鉴 EasyColorPicker 的 lock 按钮。
+     */
+    var pickerLocked by mutableStateOf(false)
+        private set
+    fun updatePickerLocked(locked: Boolean) {
+        pickerLocked = locked
+    }
+    fun updatePickerScale(newScale: Float) {
+        pickerScale = newScale.coerceIn(1f, 12f)
+        bumpPickerFrame()
+    }
+
+    fun updatePickerOffset(dx: Float, dy: Float) {
+        pickerOffsetX += dx
+        pickerOffsetY += dy
+        bumpPickerFrame()
+    }
+
+    /**
+     * [修「关闭取色器后拖图片会拖到工具栏下面」]
+     * 平移时按「图片缩放后的实际大小」夹紧偏移量：
+     *  - 缩放后图片比容器小 → 该轴偏移强制 0（居中，不许拖走）
+     *  - 缩放后图片比容器大 → 偏移限制在 ±(超出量/2)，保证边缘不会拖进框内留白
+     *
+     * @param dx/dy    本次手势的屏幕位移
+     * @param boxW/boxH 容器尺寸（px）
+     * @param baseW/baseH 图片在 scale=1 时的显示尺寸（contain 后的 rect 宽高，px）
+     */
+    fun updatePickerOffsetClamped(
+        dx: Float,
+        dy: Float,
+        boxW: Float,
+        boxH: Float,
+        baseW: Float,
+        baseH: Float,
+    ) {
+        if (boxW <= 0f || boxH <= 0f || baseW <= 0f || baseH <= 0f) {
+            pickerOffsetX += dx
+            pickerOffsetY += dy
+            return
+        }
+        val s = pickerScale.coerceAtLeast(1f)
+        // 缩放后的图片尺寸
+        val imgW = baseW * s
+        val imgH = baseH * s
+        // 单轴可移动余量（图片比容器大才有）
+        val maxX = ((imgW - boxW) / 2f).coerceAtLeast(0f)
+        val maxY = ((imgH - boxH) / 2f).coerceAtLeast(0f)
+        pickerOffsetX = (pickerOffsetX + dx).coerceIn(-maxX, maxX)
+        pickerOffsetY = (pickerOffsetY + dy).coerceIn(-maxY, maxY)
+        bumpPickerFrame()
+    }
+
+    /** 缩放时同步把偏移夹回合法范围（缩小后图片回到容器内时偏移自动归 0）。 */
+    fun updatePickerScaleClamped(
+        newScale: Float,
+        boxW: Float,
+        boxH: Float,
+        baseW: Float,
+        baseH: Float,
+    ) {
+        val s = newScale.coerceIn(1f, 12f)
+        pickerScale = s
+        if (boxW <= 0f || boxH <= 0f || baseW <= 0f || baseH <= 0f) return
+        val maxX = ((baseW * s - boxW) / 2f).coerceAtLeast(0f)
+        val maxY = ((baseH * s - boxH) / 2f).coerceAtLeast(0f)
+        pickerOffsetX = pickerOffsetX.coerceIn(-maxX, maxX)
+        pickerOffsetY = pickerOffsetY.coerceIn(-maxY, maxY)
+        bumpPickerFrame()
+    }
+    /**
+     * 双指手势实时应用（每一帧都生效，不再累积到松手才跳变——旧逻辑
+     * 只累积 totalZoom、panAcc 从不应用，表现为调整图片极卡/不动/松手跳一下）。
+     *
+     * 以双指中心为锚点缩放：中心下的图片点保持不动，再叠加本帧 pan。
+     * 变换模型与绘制/toPixel 一致：screen = center + offset + (base - center) * scale。
+     */
+    fun updatePickerTransformClamped(
+        zoomFactor: Float,
+        panX: Float,
+        panY: Float,
+        centroidX: Float,
+        centroidY: Float,
+        boxW: Float,
+        boxH: Float,
+        baseW: Float,
+        baseH: Float,
+    ) {
+        if (boxW <= 0f || boxH <= 0f || baseW <= 0f || baseH <= 0f) return
+        val next = PickerMapping.transformAfterGesture(
+            old = PickerMapping.Transform(pickerScale, pickerOffsetX, pickerOffsetY),
+            zoomFactor = zoomFactor, panX = panX, panY = panY,
+            centroidX = centroidX, centroidY = centroidY,
+            boxW = boxW, boxH = boxH, baseW = baseW, baseH = baseH,
+        )
+        if (next.scale == pickerScale && next.offsetX == pickerOffsetX &&
+            next.offsetY == pickerOffsetY
+        ) return
+        pickerScale = next.scale
+        pickerOffsetX = next.offsetX
+        pickerOffsetY = next.offsetY
+        bumpPickerFrame()
+    }
+
+    fun resetPickerTransform() {
+        pickerScale = 1f
+        pickerOffsetX = 0f
+        pickerOffsetY = 0f
+        bumpPickerFrame()
+    }
+
+    /** 取色器保存的颜色（用于画布编辑取用）。 */
+    val pickerSavedColors = mutableStateListOf<Int>()
+
+    init {
+        // 恢复之前保存的颜色
+        val raw = prefs.getString("picker_saved_colors", "") ?: ""
+        if (raw.isNotEmpty()) {
+            raw.split(",").forEach { tok ->
+                tok.trim().toIntOrNull()?.let { pickerSavedColors.add(it) }
+            }
+        }
+    }
+
+    /** 保存当前取到的颜色（最多 60 个，最新在前，自动去重）。
+     *  [同步] 同时写进画布编辑的自定义色板，让编辑器里也能直接用这些颜色。 */
+    fun savePickerColor(): Boolean {
+        if (pickerPoint == null) return false
+        val c = pickerColor
+        pickerSavedColors.remove(c)
+        pickerSavedColors.add(0, c)
+        while (pickerSavedColors.size > 60) pickerSavedColors.removeAt(pickerSavedColors.lastIndex)
+        prefs.edit()
+            .putString("picker_saved_colors", pickerSavedColors.joinToString(","))
+            .apply()
+
+        // 同步到编辑器色板（去重、最多 24 个，与原逻辑一致），
+        // 并同步到全屏色板第 1 组
+        customPalette.remove(c)
+        customPalette.add(0, c)
+        while (customPalette.size > 24) customPalette.removeAt(customPalette.lastIndex)
+        saveEditorPalette()
+        syncGroup1FromCustomPalette()
+        return true
+    }
+
+    /** 删除某个已保存的颜色。 */
+    fun removePickerSavedColor(color: Int) {
+        pickerSavedColors.remove(color)
+        prefs.edit()
+            .putString("picker_saved_colors", pickerSavedColors.joinToString(","))
+            .apply()
+    }
+
+    /** 把已保存的颜色设为编辑器当前色（供画布编辑使用）。 */
+    fun useSavedPickerColor(color: Int) {
+        editorColor = color
+    }
+
+    // ==================== [第5项] 取色器相册选择 ====================
 
     private fun historyDir(): java.io.File? {
         val d = java.io.File(getApplication<Application>().filesDir, "history")
@@ -1332,8 +2791,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 编辑器提示节流：同一条 3 秒内只弹一次，防连点刷屏。 */
+    private val editorToastThrottle = ToastThrottle()
+
+    /** [key] 这条编辑器提示现在是否可以弹（全屏/非全屏共用同一节流）。 */
+    fun shouldShowEditorToast(key: String): Boolean =
+        editorToastThrottle.tryAcquire(key, android.os.SystemClock.elapsedRealtime())
+
     fun editorSetColor(color: Int) {
         editorColor = color
+    }
+
+    /** 画笔/橡皮的大小（1 = 单格，最大 8×8）。 */
+    var editorBrushSize by mutableIntStateOf(1)
+        private set
+
+    fun editorSetBrushSize(n: Int) {
+        editorBrushSize = n.coerceIn(1, 8)
+        prefs.edit().putInt("editor_brush_size", editorBrushSize).apply()
+    }
+
+    init {
+        editorBrushSize = prefs.getInt("editor_brush_size", 1).coerceIn(1, 8)
     }
 
     fun editorSetTool(tool: EditorTool) {
@@ -1347,21 +2826,62 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun editorTouch(x: Int, y: Int) {
         when (editorTool) {
             EditorTool.Pencil -> {
-                editorArt.setPixel(x, y, editorColor)
+                paintBrush(x, y, editorColor)
                 editorSelected = y * editorArt.width + x
             }
             EditorTool.Eraser -> {
-                editorArt.setPixel(x, y, 0x00000000)
+                paintBrush(x, y, 0x00000000)
                 editorSelected = y * editorArt.width + x
             }
             EditorTool.Eyedropper -> {
                 val c = editorArt.get(x, y)
-                if ((c ushr 24) and 0xFF > 0) editorColor = c
+                val alpha = (c ushr 24) and 0xFF
+                // [第6项] 吸管取色原来「点了没任何反应」：取到色只是静默改 editorColor，
+                // 全屏下没有当前色显示，用户完全看不出变化。
+                // 现在：取到色给出 Toast（含 HEX），透明格明确提示，便于确认操作生效。
+                if (alpha > 0) {
+                    editorColor = c
+                    val hex = String.format(
+                        "#%02X%02X%02X", (c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF,
+                    )
+                    // 同一颜色连点只提示一次（3 秒节流），换个颜色仍会提示
+                    if (shouldShowEditorToast("picked:$hex")) {
+                        Toast.makeText(
+                            getApplication(),
+                            getApplication<Application>().getString(
+                                R.string.editor_picked_color, hex,
+                            ),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                } else if (shouldShowEditorToast("picked_transparent")) {
+                    // 误点空白/透明格连点只提示一次，不刷屏
+                    Toast.makeText(
+                        getApplication(),
+                        getApplication<Application>().getString(R.string.editor_picked_transparent),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
                 editorSelected = y * editorArt.width + x
             }
             EditorTool.Fill -> {
                 editorFloodFill(x, y, editorColor)
                 editorSelected = y * editorArt.width + x
+            }
+        }
+    }
+
+    /** 按当前笔刷大小在 (x,y) 周围涂色（1=单格，n=n×n 方块）。 */
+    private fun paintBrush(x: Int, y: Int, color: Int) {
+        val n = editorBrushSize.coerceAtLeast(1)
+        if (n == 1) {
+            editorArt.setPixel(x, y, color)
+            return
+        }
+        val half = n / 2
+        for (dy in -half until (n - half)) {
+            for (dx in -half until (n - half)) {
+                editorArt.setPixel(x + dx, y + dy, color)
             }
         }
     }
@@ -1378,7 +2898,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun editorClear() = editorArt.clear()
 
+
     fun editorFillAll() = editorArt.fill(editorColor)
+
+    /**
+     * 全屏吸管取色：取 (x,y) 的颜色设为当前色并选中该格，返回取到的颜色；
+     * 透明格返回 null（不改当前色），由界面提示。
+     * 与 [editorTouch] 的吸管分支区别：不弹 Toast，界面还要接着让用户
+     * 选择存入哪一组哪一格。
+     */
+    fun editorPickColorAt(x: Int, y: Int): Int? {
+        if (x !in 0 until editorArt.width || y !in 0 until editorArt.height) return null
+        editorSelected = y * editorArt.width + x
+        val c = editorArt.get(x, y)
+        if (((c ushr 24) and 0xFF) == 0) return null
+        editorColor = c
+        return c
+    }
+
+    /**
+     * 应用噪点（全屏功能）：强度 0..1，整幅作为一步撤销。
+     * 透明像素与所有 Alpha 不变（见 [PixelNoise]）；强度为 0 或
+     * 结果无变化时不产生撤销记录。
+     */
+    fun editorApplyNoise(intensity: Float, seed: Long = System.nanoTime()) {
+        if (intensity <= 0f) return
+        val before = editorArt.snapshot()
+        val after = PixelNoise.apply(before, intensity, seed)
+        if (after.contentEquals(before)) return
+        editorArt.replaceAll(after)
+    }
 
     private fun editorFloodFill(startX: Int, startY: Int, newColor: Int) {
         val target = editorArt.get(startX, startY)
@@ -1413,6 +2962,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         croppedBitmap = null
         pixelPreview?.recycle()
         pixelPreview = null
+        pickerSource?.close()
+        pickerSource = null
+        pickerBitmap = null
     }
 
     companion object {
@@ -1423,6 +2975,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         /** 展示框预览的最大边长（1024：保证 ≤1024 画布的预览与编辑器显示完全一致）。 */
         private const val PREVIEW_MAX_EDGE = 1024
+
+        /** 拖动中的实时预览上限（256 级，实测 16ms，手机上可 12-20fps）。 */
+        private const val PREVIEW_MAX_EDGE_FAST = 256
 
         /** 画布尺寸上限。 */
         private const val MAX_CANVAS_SIZE = 999

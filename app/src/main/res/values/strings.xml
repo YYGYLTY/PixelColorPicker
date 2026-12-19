@@ -169,7 +169,7 @@
     <string name="lang_ja">日本語</string>
 
     <!-- 关于 -->
-    <string name="about_version">版本 2.0 · Jetpack Compose</string>
+    <string name="about_version">版本 3.0 · Jetpack Compose</string>
     <string name="about_what_title">这是什么</string>
     <string name="about_what_body">PixelColorPicker 是一个本地的图片像素化工具：把任意图片裁剪并转换为指定尺寸（1～999）的像素画，查看每一格的颜色，并生成可与旧版兼容的「色板码」。</string>
     <string name="about_flow_title">使用流程</string>
@@ -179,7 +179,7 @@
     <string name="about_privacy_title">隐私</string>
     <string name="about_privacy_body">所有图片处理都在本地完成，不联网、不上传，不请求存储权限（使用系统照片选择器）。</string>
     <string name="about_credits_title">贡献者</string>
-    <string name="about_credits_body">由 Astnote 与 AI 协作完成的产品重制版。</string>
+    <string name="about_credits_body">由 Shiron 与 AI 协作完成的产品重制版。</string>
 
     <!-- 反馈 -->
     <string name="toast_filled">已全部填充</string>
@@ -204,4 +204,100 @@
     <string name="about_support_body">如果这个小工具帮到了你，欢迎支持一下～</string>
     <string name="about_support_collapse">点击收起</string>
     <string name="drag_zoom_first_hint">先双指放大，再拖拽调整～</string>
+
+    <!-- [第5项] 编码列设置 -->
+    <string name="code_mode_title">编码模式</string>
+    <string name="code_mode_special16">特殊 16 色</string>
+    <string name="code_mode_common18">通用 18 色</string>
+    <string name="code_cells_title">每列格数：%1$d</string>
+    <!-- [第6项] 色板颜色上限 -->
+    <string name="palette_max_colors_title">色板颜色上限</string>
+    <string name="palette_max_colors_unlimited">不限制</string>
+    <string name="palette_max_colors_hint">超过上限时自动合并相近颜色</string>
+
+    <string name="code_range_title">起止格（共 %1$d 色）</string>
+    <string name="code_range_from">起</string>
+    <string name="code_range_to">止</string>
+    <string name="code_axis_title">取样方向</string>
+    <string name="code_axis_column">按列</string>
+    <string name="code_axis_row">按行</string>
+    <string name="code_row">第 %1$d 行</string>
+    <string name="code_auto_jump">自动跳转</string>
+    <string name="code_jump_prev">← 上一段</string>
+    <string name="code_jump_next">下一段 →</string>
+    <string name="history_detail">详情</string>
+    <string name="history_detail_failed">无法读取该记录的像素数据</string>
+    <string name="code_copied_simple">编码已复制</string>
+    <string name="picker_title">取色器</string>
+    <string name="picker_empty_hint">选择一张图片开始取色</string>
+    <string name="picker_pick_image">选择图片</string>
+    <string name="picker_change_image">换图</string>
+    <string name="picker_loading">正在载入图片…</string>
+    <string name="picker_tap_hint">在图片上点按或拖动取色</string>
+    <string name="picker_adjust_hint">双指缩放 · 拖动调整，点按取色</string>
+    <string name="picker_magnifier">放大</string>
+    <string name="picker_copy_hex">复制色值</string>
+    <string name="picker_use_color">设为当前色</string>
+    <string name="picker_applied">已设为编辑器当前色</string>
+    <string name="clear_image">清空图片</string>
+    <string name="history_title">历史记录</string>
+    <string name="history_import_hint">点击历史记录可导入到首页继续编辑</string>
+    <string name="save_to_history">保存到历史</string>
+    <string name="save_to_history_done">已保存到历史记录</string>
+    <string name="code_cell_value_title">设置格数</string>
+    <string name="code_jump_prev_short">上一段</string>
+    <string name="code_jump_next_short">下一段</string>
+    <string name="clear_image_confirm_title">清空图片？</string>
+    <string name="clear_image_confirm_msg">将清空展示框中的图片并恢复为空白画布，此操作无法撤销。</string>
+    <string name="history_import_confirm_title">载入这条记录？</string>
+    <string name="history_import_confirm_msg">当前的像素画会被这条历史记录替换。</string>
+    <string name="settings_auto_save_history">自动保存历史</string>
+    <string name="settings_auto_save_history_desc">每次生成像素画后自动保存到历史记录</string>
+    <string name="code_settings_title">编码设置</string>
+    <string name="code_hint_col16">按列复制色板码：16 色 + 2 白（最多 18 色）</string>
+    <string name="code_hint_row16">按行复制色板码：16 色 + 2 白（最多 18 色）</string>
+    <string name="code_hint_col18">按列复制色板码：区间内实际颜色数（最多 18 色）</string>
+    <string name="code_hint_row18">按行复制色板码：区间内实际颜色数（最多 18 色）</string>
+    <string name="editor_load_failed">画布内容过大，无法载入编辑器</string>
+    <string name="picker_lock">锁定取色</string>
+    <string name="picker_reset_zoom">重置缩放</string>
+    <string name="picker_save_color">保存颜色</string>
+    <string name="picker_color_saved">颜色已保存</string>
+    <string name="picker_saved_colors">已保存的颜色</string>
+    <string name="picker_fullscreen">全屏查看</string>
+    <string name="editor_fullscreen">全屏画布</string>
+    <string name="editor_exit_fullscreen">退出全屏</string>
+    <string name="palette_preview_desc">整张像素画预览。点击或拖动可快速定位；下方输入 X / Y 跳转到指定格。右上角可以改变颜色上限。</string>
+<string name="editor_palette">色板</string>
+    <string name="editor_brush_size">笔刷大小</string>
+    <string name="editor_zoom">缩放</string>
+    <string name="editor_open_picker_confirm_title">打开取色器？</string>
+    <string name="editor_open_picker_confirm_message">将切换到竖屏取色器，取到的颜色可带回全屏编辑。</string>
+    <string name="editor_open_picker">取色器</string>
+    <string name="editor_picked_color">已取色 %1$s</string>
+    <string name="editor_picked_transparent">该格为透明，无法取色</string>
+    <string name="rotate_need_image">请先选择一张图片</string>
+    <string name="editor_preview">预览</string>
+    <string name="editor_quick_slot_hint">点按选色，长按把当前色存入格子</string>
+    <string name="editor_save_short">保存</string>
+    <string name="editor_adjust_color">调颜色</string>
+    <string name="editor_noise">噪点</string>
+    <string name="editor_noise_strength">噪点强度</string>
+    <string name="editor_noise_apply">应用噪点</string>
+    <string name="editor_noise_applied">已应用噪点，可撤销</string>
+    <string name="editor_palette_group">第%1$d组</string>
+    <string name="editor_palette_slot_hint">点按选色，空格点按存入当前色，长按清空</string>
+    <string name="editor_eyedropper_store_title">存入色板</string>
+    <string name="editor_eyedropper_store_hint">选择要放入的组和格子，点按即存入</string>
+    <string name="editor_eyedropper_use_only">仅使用此颜色</string>
+    <string name="editor_stored_to_palette">已存入第%1$d组</string>
+    <string name="history_select">多选</string>
+    <string name="history_selected_count">已选 %1$d 项</string>
+    <string name="history_select_all">全选</string>
+    <string name="history_deselect_all">取消全选</string>
+    <string name="history_delete_selected">删除所选</string>
+    <string name="history_delete_selected_count">删除所选（%1$d）</string>
+    <string name="history_delete_selected_title">删除所选 %1$d 条记录？</string>
+    <string name="editor_clear_confirm_again_title">再次确认清空？</string>
+    <string name="editor_clear_confirm_again_message">清空后画布会变成透明，可以用撤销恢复。确定要清空吗？</string>
 </resources>
