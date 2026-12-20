@@ -61,8 +61,8 @@
   </tr>
   <tr>
     <td align="center"><img src="assets/screenshots/11_palette_cap.jpg" width="230"><br><sub>色板颜色上限</sub></td>
-    <td align="center"><img src="assets/screenshots/12_about.jpg" width="230"><br><sub>关于</sub></td>
-    <td></td>
+    <td align="center"><img src="assets/screenshots/12_code.jpg" width="230"><br><sub>编码（通用 18 色 / 特殊 16 色）</sub></td>
+    <td align="center"><img src="assets/screenshots/13_about.jpg" width="230"><br><sub>关于</sub></td>
   </tr>
 </table>
 
