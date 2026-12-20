@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -224,8 +225,12 @@ fun EditorScreen(
             Column(modifier = Modifier.fillMaxSize()) {
                 Box(
                     modifier = Modifier
-                        .weight(1f, fill = false)
-                        .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.5f)
+                        // 全屏画布拿走工具条之外的全部高度。之前这里有
+                        // heightIn(max = 屏高 × 0.5) 封顶（非全屏防画布吃满
+                        // 屏幕的封顶误带进全屏），横屏时画布只占上半屏，
+                        // 工具条下面留出一大片空白。非全屏的 0.52 封顶在
+                        // 下方 Scaffold 分支里，与这里无关，不要再加回来。
+                        .weight(1f)
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                         .clip(RoundedCornerShape(14.dp))
@@ -1376,6 +1381,8 @@ private fun FullscreenToolbar(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surface)
+            // 贴屏幕底边，只让开真实的手势条 inset（沉浸式隐藏时为 0）
+            .navigationBarsPadding()
             .padding(horizontal = 8.dp, vertical = 6.dp),
     ) {
         Row(
