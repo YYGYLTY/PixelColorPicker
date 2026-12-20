@@ -37,19 +37,32 @@
 
 <table>
   <tr>
-    <td align="center" width="33%"><img src="assets/screenshots/01_home.jpg" width="230"><br><sub>首页 · 开场动画</sub></td>
+    <td align="center" width="33%"><img src="assets/screenshots/01_home.jpg" width="230"><br><sub>首页 · 选图与画布尺寸</sub></td>
     <td align="center" width="33%"><img src="assets/screenshots/02_generated.jpg" width="230"><br><sub>生成像素画</sub></td>
     <td align="center" width="33%"><img src="assets/screenshots/03_finetune.jpg" width="230"><br><sub>微调控制与算法选择</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="assets/screenshots/04_custom_algo.jpg" width="230"><br><sub>自定义算法（实时预览）</sub></td>
     <td align="center"><img src="assets/screenshots/05_editor.jpg" width="230"><br><sub>像素编辑器</sub></td>
-    <td align="center"><img src="assets/screenshots/06_palette.jpg" width="230"><br><sub>色板（HEX / 坐标 / 同色计数）</sub></td>
+    <td align="center"><img src="assets/screenshots/07_picker.jpg" width="230"><br><sub>独立取色器（取原图颜色）</sub></td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="assets/screenshots/06_fullscreen.jpg" width="760"><br>
+  <sub>全屏画布编辑（横屏）· 三组色板 · 调色 · 噪点 · 清空可撤销</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="assets/screenshots/08_history.jpg" width="230"><br><sub>保存历史（支持多选删除）</sub></td>
+    <td align="center" width="33%"><img src="assets/screenshots/09_palette.jpg" width="230"><br><sub>色板（999×999 · HEX / 坐标 / 同色计数）</sub></td>
+    <td align="center" width="33%"><img src="assets/screenshots/10_palette_locate.jpg" width="230"><br><sub>按坐标定位</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="assets/screenshots/07_palette_locate.jpg" width="230"><br><sub>按坐标定位</sub></td>
-    <td align="center"><img src="assets/screenshots/08_code.jpg" width="230"><br><sub>编码（按列复制色板码）</sub></td>
-    <td align="center"><img src="assets/screenshots/09_about.jpg" width="230"><br><sub>关于</sub></td>
+    <td align="center"><img src="assets/screenshots/11_palette_cap.jpg" width="230"><br><sub>色板颜色上限</sub></td>
+    <td align="center"><img src="assets/screenshots/12_about.jpg" width="230"><br><sub>关于</sub></td>
+    <td></td>
   </tr>
 </table>
 
@@ -102,13 +115,6 @@
 
 像素化的本质是 **重采样（resampling）**：每个目标格子对应源图上的一块区域，程序在区域内**取样**、按**核函数**加权平均，得到该格颜色。取多少个点、怎么加权，直接决定成品的锐利程度与平滑程度。
 
-<table>
-  <tr>
-    <td align="center" width="50%"><img src="assets/screenshots/01_home.jpg" width="250"><br><sub>首页 · 小画布（16×16）</sub></td>
-    <td align="center" width="50%"><img src="assets/screenshots/02_generated.jpg" width="250"><br><sub>首页 · 大画布（999×999）</sub></td>
-  </tr>
-</table>
-
 <p align="center">
   <img src="assets/screenshots/04_custom_algo.jpg" width="330"><br>
   <sub>自定义算法面板：取色方式 × 平滑程度，实时预览</sub>
@@ -118,14 +124,17 @@
 
 | 算法 | 核函数 / 采样方式 | 采样点数 | 特性 | 适合 |
 |---|---|---|---|---|
-| **最近邻** Nearest | 点采样（box） | 1×1 = 1 | 边缘绝对锐利、颗粒感强，**不会产生新颜色** | 像素画 / 需保留原图色板（默认） |
-| **双线性** Bilinear | 三角滤波，可分离 2×2 | 2×2 = 4 | 轻微柔化，速度快 | 通用、快速预览 |
-| **双三次** Bicubic | Catmull-Rom 三次卷积（a = −0.5） | 4×4 = 16 | 平滑自然、细节保留好，略带锐化 | 照片质感 |
+| **区域平均** Average | 双线性核 + 密集采样 | 最多 6×6 = 36 | 按覆盖面积平均，噪点 / 摩尔纹最少 | 大幅缩小、去噪（**默认**） |
 | **Lanczos** | 窗化 sinc（a = 2） | 4×4 = 16 | 细节保留最好，硬边缘可能有轻微振铃 | 高保真缩略 |
-| **区域平均** Average | 双线性核 + 密集采样 | 最多 6×6 = 36 | 按覆盖面积平均，噪点 / 摩尔纹最少 | 大幅缩小、去噪 |
+| **双三次** Bicubic | Catmull-Rom 三次卷积（a = −0.5） | 4×4 = 16 | 平滑自然、细节保留好，略带锐化 | 照片质感 |
+| **双线性** Bilinear | 三角滤波，可分离 2×2 | 2×2 = 4 | 轻微柔化，速度快 | 通用、快速预览 |
+| **最近邻** Nearest | 点采样（box） | 1×1 = 1 | 边缘绝对锐利、颗粒感强，**不会产生新颜色** | 像素画 / 需保留原图色板 |
 
 > 表中的采样点数是**上限**。程序会根据每个格子在源图上的**实际覆盖范围自适应**取样：
-> 覆盖 1.6 px 时只取 2×2 个点，而不是固定 36 个 —— 这正是 999×999 大画布能**提速约 9 倍**的关键。
+> 覆盖 1.6 px 时只取 2×2 个点，而不是固定 36 个 —— 这是 999×999 大画布在 2.0 能**提速约 9 倍**的关键。
+>
+> 3.0 进一步把双线性 / 双三次 / Lanczos 改为**可分离权重 + 多核并行**，拖拽调整时每帧预览
+> 实测提速约 **Lanczos 56× / 区域平均 19× / 双三次 7× / 双线性 4×**，画质不降反略有提升。
 
 ### 🎛 自定义算法
 
@@ -164,7 +173,9 @@
 4. 点击「**生成像素画**」
 5. 在「**色板**」查看每一格颜色（点击复制），在「**编码**」按列复制色板码
 
-> 也可以点「画布编辑」从空白画布开始手绘，完成后保存到相册或历史记录。
+> 也可以点「画布编辑」从空白画布开始手绘（支持横屏全屏编辑），完成后保存到相册或历史记录。
+>
+> 首页右上角的滴管按钮可进入**独立取色器**：选任意图片，点按 / 拖动即可取原图颜色，支持保存常用色。
 
 ---
 
@@ -190,9 +201,12 @@
 <summary><b>技术栈与实现要点</b></summary>
 
 - Kotlin 2.3 / AGP 9.0 / Jetpack Compose（BOM 2026.01.01）+ Material 3，单 Activity
-- 自研像素化引擎：自适应超采样 + 核函数插值（最近邻 / 双线性 / 双三次 / Lanczos / 区域平均）
+- 自研像素化引擎：自适应超采样 + 核函数插值（区域平均 / Lanczos / 双三次 / 双线性 / 最近邻）+ 可分离权重多核并行
+- 颜色量化（ColorQuantizer）：超出「颜色数量上限」时按相近度合并颜色
 - 大画布优化：预览结果复用、采样密度自适应、同色计数后台计算
 - 色板网格虚拟化绘制（滚动占位 + 可视区 Canvas），999×999 依然流畅
+- 全屏编辑器：三组色板（每组两列 24 格）+ 噪点 + 调色面板，独立 `PixelCanvas` 手势与映射
+- 142 个 JVM 单元测试覆盖编码、像素化、量化、取色映射、旋转、网格导出、缩放锚点等
 - 无第三方网络库；更新检查仅请求一个静态 JSON
 
 </details>
