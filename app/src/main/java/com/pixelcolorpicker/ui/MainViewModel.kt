@@ -908,6 +908,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             generatedCanvasHeight = canvasHeight
             isPixelated = true
             refreshPreviewDebounced()
+            // [修「自动生成 + 自动保存历史」不生效] 这里走的是自动生成，不经过 generate()，
+            // 而自动保存挂在 ensurePixelGrid() 的完成回调里；不主动算网格的话
+            // pixelGrid 一直是 null，autoSaveIfNeeded() 直接 return，历史里什么都不会出现。
+            if (autoSaveHistory) {
+                ensurePixelGrid()
+            }
         }
     }
 
