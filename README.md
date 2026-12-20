@@ -247,12 +247,12 @@ com.pixelcolorpicker
 
 | 贡献者 | 分工 |
 |---|---|
-| **Astnote** | 统筹 · 测试 |
+| **Shiron** | 统筹 · 测试 |
 | **DeepSeek** | 全栈开发 |
 | **ChatGPT** | 操控逻辑 |
 | **Doubao** | 图标绘制 |
 
-由 **Astnote** 与 AI 协作完成的产品重制 ❤️
+由 **Shiron** 与 AI 协作完成的产品重制 ❤️
 
 ---
 
